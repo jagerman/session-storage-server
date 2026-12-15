@@ -1942,11 +1942,15 @@ void RequestHandler::process_onion_req(RelayToServerInfo&& info, OnionRequestMet
                         else
                             res.status = http::BAD_GATEWAY;
                     } else {
-                        res.status.first = r.status_code;
-                        res.status.second = r.status_line;
-                        for (auto& [k, v] : r.headers)
+                        // The status only views its reason phrase, and the reply may be sent from
+                        // another thread after this callback returns, so the response holding the
+                        // phrase has to live as long as the reply.
+                        auto owned = std::make_shared<http::Response>(std::move(r));
+                        res.status = {owned->status_code, owned->reason};
+                        for (auto& [k, v] : owned->headers)
                             res.headers.emplace_back(k, std::move(v));
-                        res.body = std::move(r.body);
+                        res.body = std::move(owned->body);
+                        res.keepalive = std::move(owned);
                     }
 
                     cb(std::move(res));
