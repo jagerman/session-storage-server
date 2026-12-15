@@ -12,6 +12,9 @@ using nlohmann::json;
 namespace oxenss::rpc {
 
 static auto logcat = log::Cat("rpc");
+// Rejected payloads are logged in their own category, so that their contents can be turned on
+// without the rest of rpc's debug logging.
+static auto invalid_logcat = log::Cat("rpc.invalid");
 
 ParsedInfo process_inner_request(std::string plaintext) {
 
@@ -132,9 +135,20 @@ CiphertextPlusJson parse_combined_payload(std::string_view payload) {
 
     log::trace(logcat, "Parsing payload of length: {}", payload.size());
 
+    // A payload that fails the size checks is usually not an onion request at all (such as a json
+    // storage RPC request sent to an onion endpoint), and its start shows what it actually was.
+    auto log_rejected = [whole = payload] {
+        log::debug(
+                invalid_logcat,
+                "Rejected onion payload ({} bytes): {:120s}",
+                whole.size(),
+                util::escaped{whole});
+    };
+
     /// First 4 bytes as number
     if (payload.size() < 4) {
         log::warning(logcat, "Unexpected payload size; expected ciphertext size");
+        log_rejected();
         throw std::runtime_error{"Unexpected payload size; expected ciphertext size"};
     }
 
@@ -147,6 +161,7 @@ CiphertextPlusJson parse_combined_payload(std::string_view payload) {
     if (payload.size() < n) {
         auto msg = fmt::format("Unexpected payload size {}, expected >= {}", payload.size(), n);
         log::warning(logcat, "{}", msg);
+        log_rejected();
         throw std::runtime_error{msg};
     }
 

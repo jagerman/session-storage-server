@@ -16,6 +16,7 @@ add_executable(Test
     serialization.cpp
     service_node.cpp
     storage.cpp
+    string_utils.cpp
     swarm.cpp
 )
 

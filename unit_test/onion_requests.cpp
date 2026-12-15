@@ -2,6 +2,8 @@
 
 #include <oxenss/rpc/onion_processing.h>
 
+#include <nlohmann/json.hpp>
+
 using namespace oxenss::rpc;
 using namespace oxenss::crypto;
 using namespace std::literals;
@@ -95,4 +97,13 @@ TEST_CASE("onion request - url target filtering", "[onion][relay]") {
     CHECK_FALSE(is_onion_url_target_allowed("/not_loki/v3/lsrpc"));
     CHECK_FALSE(is_onion_url_target_allowed("/loki/v3"));
     CHECK_FALSE(is_onion_url_target_allowed("/loki/v3/lsrpc?foo=bar"));
+}
+
+// A json storage RPC request sent to an onion endpoint has its first four characters read as the
+// ciphertext length, which is far longer than the request itself.
+TEST_CASE("onion request - json body instead of an onion payload", "[onion]") {
+    CHECK_THROWS_AS(
+            parse_combined_payload(R"({"method": "get_swarm", "params": {"pubkey": "05abcdef"}})"),
+            std::runtime_error);
+    CHECK_THROWS_AS(parse_combined_payload("\x7b\x22"sv), std::runtime_error);
 }

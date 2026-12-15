@@ -148,8 +148,9 @@ parse_result parse_cli_args(int argc, char* argv[]) {
                "CAT=LEVEL entries adjust individual categories (e.g. 'db=debug'), and a bare "
                "level (trace, debug, info, warning, error, critical, off) resets everything, "
                "defaults included (e.g. 'warning,snode=debug').  Storage server categories: "
-               "daemon, server, ssquic, snode, swarm, db, rpc, http, crypto, logging; the quic "
-               "and oxenmq libraries log under those names."_format(logging::DEFAULT_LOG_LEVELS))
+               "daemon, server, ssquic, snode, swarm, db, rpc, rpc.invalid (the contents of "
+               "rejected onion payloads), http, crypto, logging; the quic and oxenmq libraries "
+               "log under those names."_format(logging::DEFAULT_LOG_LEVELS))
             ->type_name("LEVELS")
             // A config file value is split on commas into several values; put them back together.
             ->join(',');

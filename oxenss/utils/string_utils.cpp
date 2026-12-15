@@ -1,5 +1,6 @@
 #include "string_utils.hpp"
 #include <fmt/format.h>
+#include <oxenc/hex.h>
 #include <array>
 #include <cassert>
 #include <iterator>
@@ -73,6 +74,65 @@ std::string lowercase_ascii_string(std::string_view src) {
     for (char ch : src)
         result += ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
     return result;
+}
+
+namespace {
+    // Returns the length of one byte's escaped form.
+    int escaped_width(unsigned char byte) {
+        return byte == '\\' ? 2 : byte >= 0x20 && byte <= 0x7e ? 1 : 4;
+    }
+
+    // Writes the escaped form of one byte into `buf`, which needs room for 4 characters, and
+    // returns its length.
+    int escape_byte(unsigned char byte, char* buf) {
+        if (byte == '\\') {
+            buf[0] = buf[1] = '\\';
+            return 2;
+        }
+        if (byte >= 0x20 && byte <= 0x7e) {
+            buf[0] = static_cast<char>(byte);
+            return 1;
+        }
+        buf[0] = '\\';
+        buf[1] = 'x';
+        oxenc::to_hex(&byte, &byte + 1, buf + 2);
+        return 4;
+    }
+}  // namespace
+
+fmt::format_context::iterator detail::escape_to(
+        fmt::format_context::iterator out, std::string_view str, int max_length) {
+    assert(max_length >= 1);
+
+    char buf[4];
+    int written = 0;
+    for (size_t i = 0; i < str.size(); i++) {
+        int n = escape_byte(str[i], buf);
+        // Output that stays within the first max_length - 1 characters is written whether or not
+        // the result ends up truncated.
+        if (written + n < max_length) {
+            out = std::copy_n(buf, n, out);
+            written += n;
+            continue;
+        }
+
+        // This byte reaches or passes the limit, so whether to truncate depends on whether the
+        // rest of the input fits exactly.  At most a few more bytes can fit, so this only looks a
+        // few bytes ahead.
+        int total = written;
+        for (size_t j = i; j < str.size() && total <= max_length; j++)
+            total += escaped_width(str[j]);
+        if (total <= max_length) {
+            for (; i < str.size(); i++)
+                out = std::copy_n(buf, escape_byte(str[i], buf), out);
+            return out;
+        }
+
+        out = std::copy_n(buf, max_length - 1 - written, out);
+        constexpr std::string_view ellipsis{"…"};
+        return std::copy(ellipsis.begin(), ellipsis.end(), out);
+    }
+    return out;
 }
 
 std::string short_duration(std::chrono::duration<double> dur) {

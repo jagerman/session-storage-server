@@ -2,6 +2,7 @@
 
 // Copied entirely from oxen-core, minus the epee bits.
 
+#include <fmt/format.h>
 #include <oxenc/common.h>
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -156,6 +158,27 @@ inline std::string to_str(std::u8string_view u8s) {
 
 std::string lowercase_ascii_string(std::string_view src);
 
+/// This wraps a string so that it formats safely for a log line: every byte outside printable ASCII
+/// (0x20-0x7e) is written as a `\xNN` escape and a backslash as `\\`, so that the original bytes
+/// can be read back unambiguously.  Use it as, for example,
+///
+///     log::debug(logcat, "Got {:120s}", util::escaped{payload});
+///
+/// The number in `{:120s}` is optional, and `{:s}` and `{}` are the same as each other.  The number
+/// limits the formatted output, not the input, so escaped bytes use up more of it.  When the output
+/// would be longer, it is cut to one less than the limit followed by "…" (one character, though
+/// three bytes of UTF-8); the cut may fall in the middle of an escape.
+struct escaped {
+    std::string_view str;
+};
+
+namespace detail {
+    // Writes the escaped form of `str` to `out`, limited to `max_length` characters as described
+    // for util::escaped, and returns the advanced iterator.  `max_length` must be at least 1.
+    fmt::format_context::iterator escape_to(
+            fmt::format_context::iterator out, std::string_view str, int max_length);
+}  // namespace detail
+
 /// Converts a duration into a human friendlier string, such as "3d7h47m12s" or "347µs"
 std::string friendly_duration(std::chrono::nanoseconds dur);
 
@@ -167,3 +190,35 @@ std::string short_duration(std::chrono::duration<double> dur);
 std::string get_human_readable_bytes(uint64_t bytes);
 
 }  // namespace oxenss::util
+
+template <>
+struct fmt::formatter<oxenss::util::escaped> {
+    int max_length = std::numeric_limits<int>::max();
+
+    // Accepts `{:NUMs}`, `{:s}` and `{}`.
+    constexpr format_parse_context::iterator parse(format_parse_context& ctx) {
+        auto it = ctx.begin(), end = ctx.end();
+        if (it != end && *it >= '0' && *it <= '9') {
+            int limit = 0;
+            for (; it != end && *it >= '0' && *it <= '9'; ++it) {
+                if (limit > (std::numeric_limits<int>::max() - 9) / 10)
+                    throw format_error{"escaped string length limit is too large"};
+                limit = limit * 10 + (*it - '0');
+            }
+            if (limit < 1)
+                throw format_error{"escaped string length limit must be at least 1"};
+            if (it == end || *it != 's')
+                throw format_error{"escaped string length limit must be followed by 's'"};
+            max_length = limit;
+        }
+        if (it != end && *it == 's')
+            ++it;
+        if (it != end && *it != '}')
+            throw format_error{"invalid format for an escaped string"};
+        return it;
+    }
+
+    format_context::iterator format(const oxenss::util::escaped& e, format_context& ctx) const {
+        return oxenss::util::detail::escape_to(ctx.out(), e.str, max_length);
+    }
+};
