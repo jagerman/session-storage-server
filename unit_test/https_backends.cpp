@@ -461,6 +461,52 @@ TEST_CASE("https backends", "[https]") {
                     CHECK(took < window + 6s);
                 }
 
+                SECTION("a body that stops arriving is cut off") {
+                    // A client that sends part of a body and then nothing is left to each library's
+                    // inactivity timeout, which every backend sets to HTTPS_IDLE_TIMEOUT
+                    // (uWebSockets' only checks every 4 seconds, so it can be up to that late).
+                    // HTTP/2 stalls are governed by H2O's HTTP/2 idle timer instead, so this covers
+                    // HTTP/1.1 only.
+                    if (!node.http2()) {
+                        bool sent = false;
+                        CURL* curl = curl_easy_init();
+                        auto url = node.url("/onion_req/v2");
+                        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+                        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+                        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t{1000});
+                        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+                        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+                        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+                        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 40L);
+                        // Sends 10 bytes of the promised 1000, then pauses the upload for good.
+                        curl_easy_setopt(
+                                curl,
+                                CURLOPT_READFUNCTION,
+                                +[](char* buf, size_t, size_t, void* p) -> size_t {
+                                    auto& sent = *static_cast<bool*>(p);
+                                    if (sent)
+                                        return CURL_READFUNC_PAUSE;
+                                    sent = true;
+                                    std::memset(buf, 'x', 10);
+                                    return 10;
+                                });
+                        curl_easy_setopt(curl, CURLOPT_READDATA, &sent);
+                        curl_easy_setopt(
+                                curl,
+                                CURLOPT_WRITEFUNCTION,
+                                +[](char*, size_t size, size_t n, void*) { return size * n; });
+                        auto started = std::chrono::steady_clock::now();
+                        auto rc = curl_easy_perform(curl);
+                        auto took = std::chrono::steady_clock::now() - started;
+                        long code = 0;
+                        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+                        curl_easy_cleanup(curl);
+                        CHECK((rc != CURLE_OK || code != 200));
+                        CHECK(took >= server::HTTPS_IDLE_TIMEOUT);
+                        CHECK(took < server::HTTPS_IDLE_TIMEOUT + 6s);
+                    }
+                }
+
                 SECTION("keep-alive") {
                     cpr::Session s;
                     s.SetUrl(cpr::Url{node.url("/storage_rpc/v1")});

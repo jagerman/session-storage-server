@@ -80,6 +80,11 @@ size_t to_sockaddr(const std::string& addr, uint16_t port, sockaddr_storage& out
 inline constexpr const char* OPENSSL_TLS12_CIPHERS =
         "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305";
 
+// An HTTP/1.1 connection that sends nothing for this long, part-way through a request or while idle
+// between requests, is dropped.  This is uWebSockets' timeout, which it hard-codes
+// (HTTP_IDLE_TIMEOUT_S in its HttpContext.h); the other backends are set to match it.
+inline constexpr auto HTTPS_IDLE_TIMEOUT = 10s;
+
 // Request bodies have to keep arriving at an average of at least 10 KiB/s: a connection gets
 // BODY_RECEIVE_WINDOW from the start of a body to deliver BODY_RECEIVE_WINDOW_BYTES of body, and
 // another BODY_RECEIVE_WINDOW each time it does.  Without this, a client trickling its body in a

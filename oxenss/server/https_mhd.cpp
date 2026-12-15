@@ -111,8 +111,8 @@ namespace {
             ":-GROUP-ALL:+GROUP-X25519:+GROUP-SECP256R1"
             ":%NO_TICKETS";
 
-    // Idle keep-alive connections are dropped after this, matching uWebSockets' default.
-    constexpr unsigned connection_timeout_s = 10;
+    constexpr auto connection_timeout_s =
+            std::chrono::duration_cast<std::chrono::seconds>(HTTPS_IDLE_TIMEOUT).count();
     // Per-connection pool for headers and the upload buffer.  Bigger than the 32k default so that a
     // typical onion request arrives in one or two callbacks rather than several.
     constexpr size_t connection_memory_limit = 128 * 1024;
@@ -367,7 +367,7 @@ MHD_Daemon* HTTPS_MHD::start_daemon(const std::string& addr, uint16_t port, bool
             {MHD_OPTION_EXTERNAL_LOGGER, fn_ptr(+logger), this},
             {MHD_OPTION_SOCK_ADDR, 0, &ss},
             {MHD_OPTION_NOTIFY_COMPLETED, fn_ptr(+completed), this},
-            {MHD_OPTION_CONNECTION_TIMEOUT, connection_timeout_s, nullptr},
+            {MHD_OPTION_CONNECTION_TIMEOUT, static_cast<intptr_t>(connection_timeout_s), nullptr},
             {MHD_OPTION_CONNECTION_MEMORY_LIMIT,
              static_cast<intptr_t>(connection_memory_limit),
              nullptr},

@@ -227,6 +227,11 @@ struct HTTPS_H2O::Impl {
         // over-size request gets the same response whichever backend is running.  H2O never reads
         // more of a body than we ask it for, so its own limit is not needed to bound memory.
         globalconf.max_request_entity_size = SIZE_MAX;
+        // H2O's default here is 5 seconds.  Besides covering a request that stops arriving, it is
+        // also the longest H2O waits for a slow client to take more of a response, so a shorter
+        // one cuts off downloads over slow links sooner than uWebSockets does.
+        globalconf.http1.req_io_timeout =
+                std::chrono::duration_cast<std::chrono::milliseconds>(HTTPS_IDLE_TIMEOUT).count();
         // At shutdown an HTTP/2 connection is told (GOAWAY) not to start anything new, and by
         // default H2O then waits however long its streams take; this has it close the connection
         // once our own grace period is up.
