@@ -16,7 +16,6 @@
 #include <oxenss/snode/service_node.h>
 #include <oxenss/version.h>
 
-#include <cpr/cpr.h>
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 #include <oxenc/base64.h>
@@ -29,7 +28,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <random>
@@ -108,8 +109,8 @@ struct test_node {
     rpc::RateLimiter rl;
     std::unique_ptr<server::HTTPS> https;
     uint16_t port;
-    // The HTTP version the test's requests use.
-    cpr::HttpVersion http_version{cpr::HttpVersionCode::VERSION_1_1};
+    // The HTTP version the test's requests use, as a CURL_HTTP_VERSION_* value.
+    long http_version = CURL_HTTP_VERSION_1_1;
 
     explicit test_node(server::HttpsBackend backend) :
             omq{keys.x25519, {}},
@@ -144,7 +145,7 @@ struct test_node {
         return "https://127.0.0.1:{}{}"_format(port, path);
     }
 
-    bool http2() const { return http_version.code != cpr::HttpVersionCode::VERSION_1_1; }
+    bool http2() const { return http_version != CURL_HTTP_VERSION_1_1; }
 
     // The status line a response with `code` should arrive with.  HTTP/2 has no reason phrase, so
     // checking this also confirms that HTTP/2 really was negotiated.
@@ -161,11 +162,11 @@ bool client_has_http2() {
 
 // The HTTP versions to test each backend over: every version it serves that the test client can
 // speak.
-std::vector<cpr::HttpVersion> http_versions(server::HttpsBackend backend) {
-    std::vector<cpr::HttpVersion> versions{cpr::HttpVersion{cpr::HttpVersionCode::VERSION_1_1}};
+std::vector<long> http_versions(server::HttpsBackend backend) {
+    std::vector<long> versions{CURL_HTTP_VERSION_1_1};
     if (backend == server::HttpsBackend::h2o) {
         if (client_has_http2())
-            versions.emplace_back(cpr::HttpVersionCode::VERSION_2_0);
+            versions.push_back(CURL_HTTP_VERSION_2_0);
         else
             WARN("libcurl here has no HTTP/2 support; testing " << to_string(backend)
                                                                 << " over HTTP/1.1 only");
@@ -173,30 +174,127 @@ std::vector<cpr::HttpVersion> http_versions(server::HttpsBackend backend) {
     return versions;
 }
 
-std::string_view version_name(const cpr::HttpVersion& v) {
-    return v.code == cpr::HttpVersionCode::VERSION_1_1 ? "HTTP/1.1" : "HTTP/2";
+std::string_view version_name(long version) {
+    return version == CURL_HTTP_VERSION_1_1 ? "HTTP/1.1" : "HTTP/2";
 }
 
-// Our certificate is self-signed and not something a client can verify (see server_certificates);
-// real clients turn verification off the same way.
-const cpr::SslOptions no_verify =
-        cpr::Ssl(cpr::ssl::VerifyHost{false}, cpr::ssl::VerifyPeer{false});
+// libcurl initializes itself globally the first time a handle is created, which older versions
+// cannot do safely while another thread is creating one, as the concurrent tests do.
+const struct curl_global_guard {
+    curl_global_guard() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+    ~curl_global_guard() { curl_global_cleanup(); }
+} curl_global;
 
-cpr::Response post(
+// A callback that supplies an upload's body: it puts up to `size` bytes into `buf` and sets `size`
+// to the number it put there (0 at the end of the body), or returns false to abort the upload.
+using read_callback = std::function<bool(char* buf, size_t& size)>;
+
+// A blocking HTTPS request to a test node, made over the node's HTTP version.  It is a GET unless
+// given a body with post() or upload().  Performing it again reuses its connection, as a
+// keep-alive client does.
+class test_request {
+  public:
+    test_request(const test_node& node, std::string_view path) : req{node.url(path)} {
+        auto* curl = req.handle();
+        // Our certificate is self-signed and not something a client can verify (see
+        // server_certificates); real clients turn verification off the same way.
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, node.http_version);
+        // Clients offer compression, which the backends could otherwise answer differently.
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        // libcurl would otherwise hold back large and unknown-length bodies for up to a second
+        // waiting for a 100 Continue, which would skew the timing of the slow-upload tests.
+        req.add_header("Expect:");
+    }
+
+    // Makes the request a POST with `body` as its body.
+    test_request& post(std::string body) {
+        req.post(std::move(body));
+        return *this;
+    }
+
+    // Adds a header line, such as "X-Loki-Long-Poll: 1", to the request.
+    test_request& header(const std::string& line) {
+        req.add_header(line);
+        return *this;
+    }
+
+    // Makes the request a POST whose body comes from `read`, and whose length is not known in
+    // advance: libcurl sends it chunked over HTTP/1.1, and over HTTP/2 as DATA frames without a
+    // Content-Length.
+    test_request& upload(read_callback read) {
+        reader = std::move(read);
+        auto* curl = req.handle();
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t{-1});
+        curl_easy_setopt(
+                curl,
+                CURLOPT_READFUNCTION,
+                +[](char* buf, size_t size, size_t nitems, void* self) -> size_t {
+                    size_t len = size * nitems;
+                    return static_cast<test_request*>(self)->reader(buf, len) ? len
+                                                                              : CURL_READFUNC_ABORT;
+                });
+        curl_easy_setopt(curl, CURLOPT_READDATA, this);
+        return *this;
+    }
+
+    // Performs the request, returning its response once it completes.
+    http::Response perform() { return req.finish(curl_easy_perform(req.handle())); }
+
+    CURL* handle() const { return req.handle(); }
+
+    // Returns the response once the request has been performed through a multi handle with
+    // `result` as its outcome.
+    http::Response finish(CURLcode result) { return req.finish(result); }
+
+  private:
+    http::Request req;
+    read_callback reader;
+};
+
+http::Response post(
         const test_node& node,
         std::string_view path,
         std::string body = "",
-        cpr::Header headers = {}) {
-    return cpr::Post(
-            cpr::Url{node.url(path)},
-            cpr::Body{std::move(body)},
-            std::move(headers),
-            no_verify,
-            node.http_version);
+        const std::vector<std::string>& headers = {}) {
+    test_request req{node, path};
+    req.post(std::move(body));
+    for (const auto& h : headers)
+        req.header(h);
+    return req.perform();
 }
 
-cpr::Response get(const test_node& node, std::string_view path) {
-    return cpr::Get(cpr::Url{node.url(path)}, no_verify, node.http_version);
+http::Response get(const test_node& node, std::string_view path) {
+    return test_request{node, path}.perform();
+}
+
+// Performs all of `requests` at once through one multi handle, as a client with many requests in
+// flight does, and returns their responses in the same order.
+std::vector<http::Response> perform_all(std::deque<test_request>& requests) {
+    http::curl_multi_ptr multi{curl_multi_init()};
+    REQUIRE(multi);
+    for (auto& r : requests)
+        REQUIRE(curl_multi_add_handle(multi.get(), r.handle()) == CURLM_OK);
+    for (int running = 1; running;) {
+        REQUIRE(curl_multi_perform(multi.get(), &running) == CURLM_OK);
+        if (running)
+            REQUIRE(curl_multi_poll(multi.get(), nullptr, 0, 1000, nullptr) == CURLM_OK);
+    }
+    std::unordered_map<CURL*, CURLcode> results;
+    int queued;
+    while (CURLMsg* msg = curl_multi_info_read(multi.get(), &queued))
+        if (msg->msg == CURLMSG_DONE)
+            results[msg->easy_handle] = msg->data.result;
+    std::vector<http::Response> responses;
+    for (auto& r : requests) {
+        curl_multi_remove_handle(multi.get(), r.handle());
+        auto it = results.find(r.handle());
+        REQUIRE(it != results.end());
+        responses.push_back(r.finish(it->second));
+    }
+    return responses;
 }
 
 const std::string info_request = R"({"method":"info","params":{}})";
@@ -345,21 +443,21 @@ TEST_CASE("https backends", "[https]") {
                     auto r = post(node, "/ping_test/v1");
                     CHECK(r.status_code == 200);
                     CHECK(r.status_line == node.status_line(200, "OK"));
-                    CHECK(r.header["X-Oxen-Snode-Pubkey"] ==
+                    CHECK(r.headers["X-Oxen-Snode-Pubkey"] ==
                           oxenc::to_base64(node.keys.legacy.pub.view()));
-                    CHECK(r.header["Server"] ==
+                    CHECK(r.headers["Server"] ==
                           "Oxen Storage Server/" + std::string{STORAGE_SERVER_VERSION_STRING});
-                    CHECK(r.header["Content-Type"] == "text/plain");
-                    CHECK(r.text.empty());
+                    CHECK(r.headers["Content-Type"] == "text/plain");
+                    CHECK(r.body.empty());
                     // An immediate reply (no body read) must not cost the client its connection.
-                    CHECK(r.header["Connection"] != "close");
+                    CHECK(r.headers["Connection"] != "close");
                 }
 
                 SECTION("deprecated stats endpoint") {
                     auto r = get(node, "/get_stats/v1");
                     CHECK(r.status_code == 200);
-                    CHECK(r.header["Content-Type"] == "application/json");
-                    auto j = nlohmann::json::parse(r.text);
+                    CHECK(r.headers["Content-Type"] == "application/json");
+                    auto j = nlohmann::json::parse(r.body);
                     CHECK(j["version"] == STORAGE_SERVER_VERSION_STRING);
                 }
 
@@ -367,20 +465,20 @@ TEST_CASE("https backends", "[https]") {
                     auto r = get(node, "/nope");
                     CHECK(r.status_code == 404);
                     CHECK(r.status_line == node.status_line(404, "Not Found"));
-                    CHECK(r.header["Content-Type"] == "text/plain");
-                    CHECK(r.text == "GET /nope Not Found");
+                    CHECK(r.headers["Content-Type"] == "text/plain");
+                    CHECK(r.body == "GET /nope Not Found");
 
                     // Right path, wrong method:
                     r = get(node, "/storage_rpc/v1");
                     CHECK(r.status_code == 404);
-                    CHECK(r.text == "GET /storage_rpc/v1 Not Found");
+                    CHECK(r.body == "GET /storage_rpc/v1 Not Found");
                 }
 
                 SECTION("storage rpc round trip through OMQ") {
                     auto r = post(node, "/storage_rpc/v1", info_request);
                     CHECK(r.status_code == 200);
-                    CHECK(r.header["Content-Type"] == "application/json");
-                    auto j = nlohmann::json::parse(r.text);
+                    CHECK(r.headers["Content-Type"] == "application/json");
+                    auto j = nlohmann::json::parse(r.body);
                     CHECK(j.count("version"));
                 }
 
@@ -402,15 +500,14 @@ TEST_CASE("https backends", "[https]") {
                 }
 
                 SECTION("obsolete long-poll header") {
-                    auto r = post(
-                            node, "/storage_rpc/v1", info_request, {{"X-Loki-Long-Poll", "1"}});
+                    auto r = post(node, "/storage_rpc/v1", info_request, {"X-Loki-Long-Poll: 1"});
                     CHECK(r.status_code == 410);
                 }
 
                 SECTION("onion request that does not parse") {
                     auto r = post(node, "/onion_req/v2", "this is not an onion request");
                     CHECK(r.status_code == 400);
-                    CHECK(r.text.starts_with("Error parsing onion request"));
+                    CHECK(r.body.starts_with("Error parsing onion request"));
                 }
 
                 SECTION("body size limit applies to uploads of unknown length") {
@@ -420,16 +517,14 @@ TEST_CASE("https backends", "[https]") {
                     // the body streams in.
                     std::string big(server::MAX_REQUEST_BODY_SIZE + 1, 'x');
                     size_t sent = 0;
-                    auto r = cpr::Post(
-                            cpr::Url{node.url("/onion_req/v2")},
-                            cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
-                                size = std::min(size, big.size() - sent);
-                                std::memcpy(buf, big.data() + sent, size);
-                                sent += size;
-                                return true;
-                            }},
-                            no_verify,
-                            node.http_version);
+                    auto r = test_request{node, "/onion_req/v2"}
+                                     .upload([&](char* buf, size_t& size) {
+                                         size = std::min(size, big.size() - sent);
+                                         std::memcpy(buf, big.data() + sent, size);
+                                         sent += size;
+                                         return true;
+                                     })
+                                     .perform();
                     CHECK(r.status_code == 413);
                 }
 
@@ -443,20 +538,20 @@ TEST_CASE("https backends", "[https]") {
                                         ? std::chrono::steady_clock::duration{10s}
                                         : server::BODY_RECEIVE_WINDOW;
                     auto started = std::chrono::steady_clock::now();
-                    auto r = cpr::Post(
-                            cpr::Url{node.url("/onion_req/v2")},
-                            cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
-                                // The client side gives up eventually, so that a backend that never
-                                // cuts it off fails the test rather than hanging it.
-                                if (std::chrono::steady_clock::now() - started > window + 20s)
-                                    return false;
-                                std::this_thread::sleep_for(500ms);
-                                buf[0] = 'x';
-                                size = 1;
-                                return true;
-                            }},
-                            no_verify,
-                            node.http_version);
+                    auto r = test_request{node, "/onion_req/v2"}
+                                     .upload([&](char* buf, size_t& size) {
+                                         // The client side gives up eventually, so that a backend
+                                         // that never cuts it off fails the test rather than
+                                         // hanging it.
+                                         if (std::chrono::steady_clock::now() - started >
+                                             window + 20s)
+                                             return false;
+                                         std::this_thread::sleep_for(500ms);
+                                         buf[0] = 'x';
+                                         size = 1;
+                                         return true;
+                                     })
+                                     .perform();
                     auto took = std::chrono::steady_clock::now() - started;
                     CHECK((r.status_code == 408 || r.status_code == 0));
                     CHECK(took >= window);
@@ -510,15 +605,12 @@ TEST_CASE("https backends", "[https]") {
                 }
 
                 SECTION("keep-alive") {
-                    cpr::Session s;
-                    s.SetUrl(cpr::Url{node.url("/storage_rpc/v1")});
-                    s.SetSslOptions(no_verify);
-                    s.SetHttpVersion(node.http_version);
-                    s.SetBody(cpr::Body{info_request});
+                    test_request req{node, "/storage_rpc/v1"};
+                    req.post(info_request);
                     for (int i = 0; i < 3; i++) {
-                        auto r = s.Post();
+                        auto r = req.perform();
                         CHECK(r.status_code == 200);
-                        CHECK(r.header["Connection"] != "close");
+                        CHECK(r.headers["Connection"] != "close");
                     }
                 }
 
@@ -527,17 +619,10 @@ TEST_CASE("https backends", "[https]") {
                     // backend is for; over HTTP/1.1 the client opens as many connections as it
                     // needs.
                     constexpr int requests = 20;
-                    cpr::MultiPerform multi;
-                    std::vector<std::shared_ptr<cpr::Session>> sessions;
-                    for (int i = 0; i < requests; i++) {
-                        auto& s = sessions.emplace_back(std::make_shared<cpr::Session>());
-                        s->SetUrl(cpr::Url{node.url("/storage_rpc/v1")});
-                        s->SetSslOptions(no_verify);
-                        s->SetHttpVersion(node.http_version);
-                        s->SetBody(cpr::Body{info_request});
-                        multi.AddSession(s);
-                    }
-                    auto responses = multi.Post();
+                    std::deque<test_request> reqs;
+                    for (int i = 0; i < requests; i++)
+                        reqs.emplace_back(node, "/storage_rpc/v1").post(info_request);
+                    auto responses = perform_all(reqs);
                     REQUIRE(responses.size() == requests);
                     for (const auto& r : responses) {
                         CHECK(r.status_code == 200);
@@ -736,22 +821,20 @@ TEST_CASE("https backend - H2O shuts down with a request still uploading", "[htt
             std::atomic<bool> stop{false};
             std::thread client{[&] {
                 bool first = true;
-                auto r = cpr::Post(
-                        cpr::Url{node.url("/onion_req/v2")},
-                        cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
-                            if (first) {
-                                first = false;
-                                uploading.set_value();
-                            }
-                            if (stop)
-                                return false;
-                            std::this_thread::sleep_for(10ms);
-                            buf[0] = 'x';
-                            size = 1;
-                            return true;
-                        }},
-                        no_verify,
-                        node.http_version);
+                auto r = test_request{node, "/onion_req/v2"}
+                                 .upload([&](char* buf, size_t& size) {
+                                     if (first) {
+                                         first = false;
+                                         uploading.set_value();
+                                     }
+                                     if (stop)
+                                         return false;
+                                     std::this_thread::sleep_for(10ms);
+                                     buf[0] = 'x';
+                                     size = 1;
+                                     return true;
+                                 })
+                                 .perform();
                 CHECK(r.status_code != 200);
             }};
 
@@ -892,17 +975,12 @@ TEST_CASE("https backend benchmark", "[.][https-bench]") {
                 auto worker = [&] {
                     std::vector<double> mine;
                     mine.reserve(per_thread);
-                    std::optional<cpr::Session> session;
-                    if (sc.keepalive) {
-                        session.emplace();
-                        session->SetUrl(cpr::Url{node.url(sc.path)});
-                        session->SetSslOptions(no_verify);
-                        session->SetHttpVersion(node.http_version);
-                        session->SetBody(cpr::Body{sc.body});
-                    }
+                    std::optional<test_request> session;
+                    if (sc.keepalive)
+                        session.emplace(node, sc.path).post(sc.body);
                     for (int i = 0; i < per_thread; i++) {
                         auto t0 = clock::now();
-                        auto r = session ? session->Post() : post(node, sc.path, sc.body);
+                        auto r = session ? session->perform() : post(node, sc.path, sc.body);
                         mine.push_back(duration<double, std::milli>(clock::now() - t0).count());
                         if (r.status_code != 200)
                             failures++;
