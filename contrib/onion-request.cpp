@@ -6,9 +6,10 @@
 
 #include <oxenss/crypto/channel_encryption.hpp>
 #include <oxenss/crypto/keys.h>
-#include <cpr/cpr.h>
+#include <oxenss/http/http_client.h>
 #include <chrono>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <sodium.h>
@@ -360,17 +361,23 @@ void onion_request(std::string ip, uint16_t port, std::vector<std::pair<ed25519_
         }
 
     } else {
-        cpr::Url target{"https://" + ip + ":" + std::to_string(port) + "/onion_req/v2"};
-        std::cerr << "Posting " << blob.size() << " onion blob to " << target.str()
+        std::string target = "https://" + ip + ":" + std::to_string(port) + "/onion_req/v2";
+        std::cerr << "Posting " << blob.size() << " onion blob to " << target
                   << " for entry node\n";
-        auto res = cpr::Post(target, cpr::Body{blob}, cpr::VerifySsl{false});
+        http::Request req{target};
+        curl_easy_setopt(req.handle(), CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(req.handle(), CURLOPT_SSL_VERIFYHOST, 0L);
+        req.post(blob);
+        auto res = req.finish(curl_easy_perform(req.handle()));
+        if (res.error != CURLE_OK)
+            std::cerr << "Request failed: " << res.error_message << "\n";
 
-        body = std::move(res.text);
+        body = std::move(res.body);
 
         auto finished = std::chrono::steady_clock::now();
         std::cerr << "Got '" << res.status_line << "' onion request response in "
                   << std::chrono::duration<double>(finished - started).count() << "s\n";
-        for (auto& [k, v] : res.header)
+        for (auto& [k, v] : res.headers)
             std::cerr << "- " << k << ": " << v << "\n";
     }
 

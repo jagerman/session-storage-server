@@ -77,7 +77,7 @@ endif ()
 
 add_executable(onion-request EXCLUDE_FROM_ALL contrib/onion-request.cpp)
 set_target_properties(onion-request PROPERTIES RUNTIME_OUTPUT_DIRECTORY contrib)
-target_link_libraries(onion-request common crypto cpr::cpr oxenmq::oxenmq oxen::quic)
+target_link_libraries(onion-request common crypto http oxenmq::oxenmq oxen::quic)
 target_include_directories(onion-request PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(quic-reach-test EXCLUDE_FROM_ALL contrib/quic-reach-test.cpp)
