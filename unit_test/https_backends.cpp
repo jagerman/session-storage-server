@@ -7,6 +7,7 @@
 
 #include <oxenss/crypto/channel_encryption.hpp>
 #include <oxenss/crypto/keys.h>
+#include <oxenss/http/http_client.h>
 #include <oxenss/rpc/rate_limiter.h>
 #include <oxenss/rpc/request_handler.h>
 #include <oxenss/server/https.h>
@@ -39,6 +40,7 @@
 extern "C" {
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <unistd.h>
 }
 
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
@@ -563,6 +565,141 @@ TEST_CASE("https backends", "[https]") {
                 }
             }
         }
+    }
+}
+
+namespace {
+
+// A TCP socket on a loopback port that leaves the connections made to it in the kernel's backlog,
+// never accepting or reading from them, so that a client's TLS handshake goes unanswered.
+struct silent_listener {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    uint16_t port = 0;
+
+    silent_listener() {
+        REQUIRE(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(listen(fd, 8) == 0);
+        socklen_t len = sizeof(addr);
+        REQUIRE(getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        port = ntohs(addr.sin_port);
+    }
+    ~silent_listener() { close(fd); }
+
+    std::string url() const { return "https://127.0.0.1:{}/"_format(port); }
+};
+
+// Makes a POST through `client` the way the daemon's reachability tests do, and waits for its
+// response.
+http::Response client_post(
+        http::Client& client,
+        std::string url,
+        std::string body = "",
+        std::chrono::milliseconds timeout = 5s,
+        bool verify = false) {
+    // Shared with the callback so that it has somewhere to deliver a late response if the wait
+    // below gives up.
+    auto result = std::make_shared<std::promise<http::Response>>();
+    auto response = result->get_future();
+    client.post(
+            [result](http::Response r) { result->set_value(std::move(r)); },
+            std::move(url),
+            std::move(body),
+            timeout,
+            std::nullopt,
+            !verify);
+    REQUIRE(response.wait_for(timeout + 5s) == std::future_status::ready);
+    return response.get();
+}
+
+}  // namespace
+
+TEST_CASE("http client", "[https]") {
+    oxen::quic::Loop loop;
+    http::Client client{loop};
+
+    for (auto backend : server::available_https_backends()) {
+        DYNAMIC_SECTION("to backend " << to_string(backend)) {
+            test_node node{backend};
+
+            SECTION("ping") {
+                auto r = client_post(client, node.url("/ping_test/v1"));
+                CHECK(r.error == CURLE_OK);
+                CHECK(r.error_message.empty());
+                CHECK(r.status_code == 200);
+                // libcurl negotiates HTTP/2 with a backend that serves it, and an HTTP/2 status
+                // line has no reason phrase.
+                if (r.status_line.starts_with("HTTP/2"))
+                    CHECK(r.reason.empty());
+                else
+                    CHECK(r.reason == "OK");
+                // HTTP/2 header names arrive in lower case; looking them up must not care.
+                CHECK(r.headers["X-Oxen-Snode-Pubkey"] ==
+                      oxenc::to_base64(node.keys.legacy.pub.view()));
+                CHECK(r.headers.count("x-oxen-snode-pubkey") == 1);
+                CHECK(r.body.empty());
+                CHECK(r.url == node.url("/ping_test/v1"));
+            }
+
+            SECTION("request and response bodies") {
+                auto r = client_post(
+                        client, node.url("/onion_req/v2"), "this is not an onion request");
+                CHECK(r.error == CURLE_OK);
+                CHECK(r.status_code == 400);
+                CHECK(r.body.starts_with("Error parsing onion request"));
+            }
+
+            SECTION("certificate verification") {
+                // Our certificate is self-signed, so a client that verifies it must refuse it.
+                auto r = client_post(client, node.url("/ping_test/v1"), "", 5s, /*verify=*/true);
+                CHECK(r.error != CURLE_OK);
+                CHECK_FALSE(r.error_message.empty());
+                CHECK(r.status_code == 0);
+            }
+        }
+    }
+
+    SECTION("connection refused") {
+        uint16_t port;
+        {
+            silent_listener closed;
+            port = closed.port;
+        }
+        auto r = client_post(client, "https://127.0.0.1:{}/"_format(port));
+        CHECK(r.error == CURLE_COULDNT_CONNECT);
+        CHECK_FALSE(r.error_message.empty());
+        CHECK(r.status_code == 0);
+    }
+
+    SECTION("timeout") {
+        silent_listener silent;
+        auto started = std::chrono::steady_clock::now();
+        auto r = client_post(client, silent.url(), "", 500ms);
+        auto took = std::chrono::steady_clock::now() - started;
+        CHECK(r.error == CURLE_OPERATION_TIMEDOUT);
+        CHECK(took >= 500ms);
+        CHECK(took < 3s);
+    }
+
+    SECTION("pending requests are dropped when the client is destroyed") {
+        silent_listener silent;
+        std::atomic<bool> called{false};
+        {
+            http::Client doomed{loop};
+            doomed.post(
+                    [&called](http::Response) { called = true; },
+                    silent.url(),
+                    "",
+                    10s,
+                    std::nullopt,
+                    true);
+            std::this_thread::sleep_for(200ms);
+        }
+        std::this_thread::sleep_for(200ms);
+        CHECK_FALSE(called);
     }
 }
 
