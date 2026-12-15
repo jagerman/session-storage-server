@@ -7,9 +7,6 @@
 [submodule "vendors/uWebSockets"]
 	path = external/uWebSockets
 	url = https://github.com/uNetworking/uWebSockets.git
-[submodule "vendors/cpr"]
-	path = external/cpr
-	url = https://github.com/whoshuu/cpr.git
 [submodule "unit_test/Catch2"]
 	path = unit_test/Catch2
 	url = https://github.com/catchorg/Catch2
