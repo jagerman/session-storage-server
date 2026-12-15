@@ -111,9 +111,17 @@ class UploadClock {
     // have been arriving too slowly.
     bool received(size_t bytes, clock::time_point now = clock::now());
 
+    // These describe the current window, for logging a connection that was too slow: the bytes
+    // received in it, when it started, and when bytes last arrived (its start, if none have).
+    size_t window_bytes() const { return window_bytes_; }
+    clock::time_point window_start() const { return window_start_; }
+    clock::time_point last_received() const { return last_received_; }
+
   private:
     int arriving_ = 0;
     clock::time_point deadline_;
+    clock::time_point window_start_;
+    clock::time_point last_received_;
     size_t window_bytes_ = 0;
 };
 

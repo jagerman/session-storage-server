@@ -189,6 +189,7 @@ void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
 
 void UploadClock::begin(clock::time_point now) {
     if (arriving_++ == 0) {
+        window_start_ = last_received_ = now;
         deadline_ = now + BODY_RECEIVE_WINDOW;
         window_bytes_ = 0;
     }
@@ -204,7 +205,9 @@ bool UploadClock::received(size_t bytes, clock::time_point now) {
     if (now > deadline_)
         return false;
     window_bytes_ += bytes;
+    last_received_ = now;
     if (window_bytes_ >= BODY_RECEIVE_WINDOW_BYTES) {
+        window_start_ = now;
         deadline_ = now + BODY_RECEIVE_WINDOW;
         window_bytes_ = 0;
     }
@@ -221,13 +224,18 @@ HttpsCall::BodyResult HttpsCall::append_body(std::string_view chunk) {
                 MAX_REQUEST_BODY_SIZE);
         return BodyResult::too_large;
     }
-    if (!upload_clock_->received(chunk.size())) {
+    auto now = UploadClock::clock::now();
+    if (auto& clock = *upload_clock_; !clock.received(chunk.size(), now)) {
+        // The window is always longer than BODY_RECEIVE_WINDOW by now, so this never divides by
+        // zero.
+        std::chrono::duration<double> elapsed = now - clock.window_start();
         log::warning(
                 logcat,
-                "Received HTTPS request from {} whose body arrived too slowly ({} bytes so far), "
-                "dropping",
+                "HTTPS body from {} too slow: {}/s over {} (last data {} ago), dropping",
                 request.remote_addr,
-                request.body.size());
+                util::get_human_readable_bytes(clock.window_bytes() / elapsed.count()),
+                util::short_duration(elapsed),
+                util::short_duration(now - clock.last_received()));
         return BodyResult::too_slow;
     }
     request.body += chunk;

@@ -306,6 +306,29 @@ TEST_CASE("https upload clock", "[https]") {
         CHECK(c.received(1, t1 + BODY_RECEIVE_WINDOW));
         CHECK_FALSE(c.received(1, t1 + BODY_RECEIVE_WINDOW + 1ms));
     }
+
+    SECTION("the current window is reported for logging") {
+        server::UploadClock c;
+        c.begin(t0);
+        CHECK(c.window_start() == t0);
+        CHECK(c.last_received() == t0);
+        CHECK(c.received(1000, t0 + 2s));
+        CHECK(c.received(500, t0 + 3s));
+        CHECK(c.window_bytes() == 1500);
+        CHECK(c.window_start() == t0);
+        CHECK(c.last_received() == t0 + 3s);
+
+        // A window's worth of bytes starts a new window.
+        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES, t0 + 4s));
+        CHECK(c.window_bytes() == 0);
+        CHECK(c.window_start() == t0 + 4s);
+        CHECK(c.last_received() == t0 + 4s);
+
+        // Bytes refused for arriving too late are not counted.
+        CHECK_FALSE(c.received(100, t0 + 4s + BODY_RECEIVE_WINDOW + 1ms));
+        CHECK(c.window_bytes() == 0);
+        CHECK(c.last_received() == t0 + 4s);
+    }
 }
 
 TEST_CASE("https backends", "[https]") {
