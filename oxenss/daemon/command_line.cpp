@@ -240,13 +240,18 @@ parse_result parse_cli_args(int argc, char* argv[]) {
                "Public port to listen on for HTTPS (TCP) connections")
             ->capture_default_str()
             ->type_name("PORT");
+    auto available = server::available_https_backends();
     std::vector<std::string> https_backends;
-    for (auto b : server::available_https_backends())
-        https_backends.emplace_back(server::to_string(b));
+    for (auto b : available) {
+        auto name = server::to_string(b), short_name = server::short_name(b);
+        https_backends.push_back(
+                name == short_name ? std::string{name} : fmt::format("{} ({})", name, short_name));
+    }
     // The compiled-in default is the preferred backend, but a build can leave it out; fall back to
     // whatever is available rather than shipping a binary that refuses to start without a flag.
-    if (std::ranges::find(https_backends, options.https_backend) == https_backends.end())
-        options.https_backend = https_backends.front();
+    if (auto b = server::parse_https_backend(options.https_backend);
+        !b || std::ranges::find(available, *b) == available.end())
+        options.https_backend = server::to_string(available.front());
     cli.add_option(
                "--https-backend",
                options.https_backend,
@@ -254,7 +259,19 @@ parse_result parse_cli_args(int argc, char* argv[]) {
                        fmt::format("{}", fmt::join(https_backends, ", ")))
             ->capture_default_str()
             ->type_name("BACKEND")
-            ->check(CLI::IsMember(https_backends));
+            // This accepts a backend's short name as well as its full one, and stores the full
+            // name, so that the rest of startup and its logging only ever see full names.
+            ->transform(CLI::Validator{
+                    [available](std::string& value) -> std::string {
+                        auto b = server::parse_https_backend(value);
+                        if (!b || std::ranges::find(available, *b) == available.end())
+                            return fmt::format(
+                                    "{} is not an HTTPS backend available in this build", value);
+                        value = server::to_string(*b);
+                        return {};
+                    },
+                    "",
+                    ""});
     cli.add_option(
             "ignored",
             [](auto&&) { return true; },

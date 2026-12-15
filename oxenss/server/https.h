@@ -40,6 +40,12 @@ enum class HttpsBackend {
 };
 
 std::string_view to_string(HttpsBackend b);
+
+// Returns the short form of a backend's name (such as "uws"), which --https-backend also accepts.
+// It is the same as to_string() for a backend whose name is already short.
+std::string_view short_name(HttpsBackend b);
+
+// Returns the backend named by either its full or its short name, or nullopt for any other name.
 std::optional<HttpsBackend> parse_https_backend(std::string_view name);
 
 // The backends compiled into this binary.

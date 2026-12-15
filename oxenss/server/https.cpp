@@ -42,6 +42,12 @@ static auto logcat = log::Cat("server");
 using nlohmann::json;
 
 namespace {
+    constexpr std::array all_backends{
+            HttpsBackend::uwebsockets,
+            HttpsBackend::microhttpd,
+            HttpsBackend::h2o,
+    };
+
     constexpr std::array backends{
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
             HttpsBackend::uwebsockets,
@@ -64,13 +70,19 @@ std::string_view to_string(HttpsBackend b) {
     return "unknown"sv;
 }
 
+std::string_view short_name(HttpsBackend b) {
+    switch (b) {
+        case HttpsBackend::uwebsockets: return "uws"sv;
+        case HttpsBackend::microhttpd: return "mhd"sv;
+        case HttpsBackend::h2o: return "h2o"sv;
+    }
+    return "unknown"sv;
+}
+
 std::optional<HttpsBackend> parse_https_backend(std::string_view name) {
-    if (name == "uwebsockets"sv || name == "uws"sv)
-        return HttpsBackend::uwebsockets;
-    if (name == "microhttpd"sv || name == "mhd"sv)
-        return HttpsBackend::microhttpd;
-    if (name == "h2o"sv)
-        return HttpsBackend::h2o;
+    for (auto b : all_backends)
+        if (name == to_string(b) || name == short_name(b))
+            return b;
     return std::nullopt;
 }
 
