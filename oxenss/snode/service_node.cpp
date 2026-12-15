@@ -1228,11 +1228,11 @@ void ServiceNode::test_reachability(
     // (recording the result takes sn_mutex_); the QUIC ping hands its result to a worker the
     // same way.
     http->post(
-            [this, test](cpr::Response r) {
+            [this, test](http::Response r) {
                 const auto& pk = test->pubkey;
                 bool success = false;
-                if (r.error.code != cpr::ErrorCode::OK) {
-                    log::debug(logcat, "FAILED HTTPS ping test of {}: {}", pk, r.error.message);
+                if (r.error != CURLE_OK) {
+                    log::debug(logcat, "FAILED HTTPS ping test of {}: {}", pk, r.error_message);
                 } else if (r.status_code != 200) {
                     log::debug(
                             logcat,
@@ -1241,7 +1241,7 @@ void ServiceNode::test_reachability(
                             r.status_code,
                             r.status_line);
                 } else {
-                    if (auto it = r.header.find(http::SNODE_PUBKEY_HEADER); it == r.header.end())
+                    if (auto it = r.headers.find(http::SNODE_PUBKEY_HEADER); it == r.headers.end())
                         log::debug(
                                 logcat,
                                 "FAILED HTTPS ping test of {}: {} response header missing",

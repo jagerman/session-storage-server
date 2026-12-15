@@ -8,6 +8,7 @@ target_link_libraries(http
     oxen::logging
     sessiondep::libevent_core
     PUBLIC
-    cpr::cpr
+    utils
+    sessiondep::libcurl
     oxen::quic
     )

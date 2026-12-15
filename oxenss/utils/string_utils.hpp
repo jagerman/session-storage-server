@@ -62,6 +62,15 @@ inline bool string_iequal(std::string_view s1, std::string_view s2) {
     });
 }
 
+/// Returns true if the first string sorts before the second string, compared case-insensitively.
+inline bool string_iless(std::string_view s1, std::string_view s2) {
+    return std::lexicographical_compare(
+            s1.begin(), s1.end(), s2.begin(), s2.end(), [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) <
+                       std::tolower(static_cast<unsigned char>(b));
+            });
+}
+
 /// Returns true if the first string matches any of the given strings case-insensitively.
 /// Arguments must be string literals, std::string, or std::string_views
 template <typename S1, typename... S>

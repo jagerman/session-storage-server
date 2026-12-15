@@ -9,16 +9,15 @@ add_library(rpc STATIC
 target_link_libraries(rpc
     PUBLIC
     nlohmann_json::nlohmann_json
+    http  # request_handler.h includes http_client.h
     PRIVATE
     crypto
     server
     snode
-    http
     utils
     logging
     version
 
-    cpr::cpr
     oxenmq::oxenmq
     oxenc::oxenc
     sessiondep::libsodium)

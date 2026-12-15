@@ -62,3 +62,17 @@ TEST_CASE("escaped string format errors", "[utils]") {
     CHECK_THROWS_AS(fmt_with("12sx"), fmt::format_error);
     CHECK_THROWS_AS(fmt_with("99999999999s"), fmt::format_error);
 }
+
+TEST_CASE("case-insensitive ordering", "[utils]") {
+    using oxenss::util::string_iless;
+
+    CHECK(string_iless("abc", "abd"));
+    CHECK(string_iless("ABC", "abd"));
+    CHECK(string_iless("abc", "ABD"));
+    CHECK_FALSE(string_iless("Content-Type", "content-type"));
+    CHECK_FALSE(string_iless("content-type", "Content-Type"));
+    CHECK(string_iless("Content", "content-type"));
+    CHECK_FALSE(string_iless("content-type", "Content"));
+    CHECK(string_iless("", "a"));
+    CHECK_FALSE(string_iless("", ""));
+}

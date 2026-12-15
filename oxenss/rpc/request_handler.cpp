@@ -1928,25 +1928,25 @@ void RequestHandler::process_onion_req(RelayToServerInfo&& info, OnionRequestMet
 
     if (auto http = http_.lock()) {
         http->post(
-                [&omq = *service_node_.omq_server(), cb = std::move(data.cb)](cpr::Response r) {
+                [&omq = *service_node_.omq_server(), cb = std::move(data.cb)](http::Response r) {
                     Response res;
-                    if (r.error.code != cpr::ErrorCode::OK) {
+                    if (r.error != CURLE_OK) {
                         log::debug(
                                 logcat,
                                 "Onion proxied request to {} failed: {}",
-                                r.url.str(),
-                                r.error.message);
-                        res.body = r.error.message;
-                        if (r.error.code == cpr::ErrorCode::OPERATION_TIMEDOUT)
+                                r.url,
+                                r.error_message);
+                        res.body = std::move(r.error_message);
+                        if (r.error == CURLE_OPERATION_TIMEDOUT)
                             res.status = http::GATEWAY_TIMEOUT;
                         else
                             res.status = http::BAD_GATEWAY;
                     } else {
                         res.status.first = r.status_code;
                         res.status.second = r.status_line;
-                        for (auto& [k, v] : r.header)
-                            res.headers.emplace_back(std::move(k), std::move(v));
-                        res.body = std::move(r.text);
+                        for (auto& [k, v] : r.headers)
+                            res.headers.emplace_back(k, std::move(v));
+                        res.body = std::move(r.body);
                     }
 
                     cb(std::move(res));

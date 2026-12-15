@@ -11,9 +11,9 @@ add_library(snode STATIC
 target_link_libraries(snode
     PUBLIC
     oxenmq::oxenmq
-    cpr::cpr
     PRIVATE
     crypto
+    http
     utils
     oxen::quic
     server
