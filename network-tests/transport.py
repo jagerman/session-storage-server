@@ -40,9 +40,9 @@ def _payload_bytes(payload):
 
 
 def _oxend_http(method, params):
-    import requests
+    import httpx
 
-    r = requests.post(
+    r = httpx.post(
         OXEND_HTTP,
         json={'jsonrpc': '2.0', 'id': '0', 'method': method, 'params': params},
         timeout=DEFAULT_TIMEOUT.total_seconds(),
@@ -74,38 +74,54 @@ class _Future:
 class HTTPS:
     """Storage RPC over HTTPS (`POST /storage_rpc/v1` with a json `method`/`params` body).  The
     storage server's certificate is self-signed, so it is not verified; the tests care about the
-    RPC, not the transport security."""
+    RPC, not the transport security.
+
+    This transport offers HTTP/2 and falls back to HTTP/1.1 if the server does not pick it; the
+    subclasses below pin one version or the other."""
 
     name = 'https'
     bt = False
     monitor = False
 
-    def __init__(self, workers=16):
-        import urllib3
+    # http2 says whether HTTP/2 is offered at all; require_http2 makes any reply that did not come
+    # over HTTP/2 a test failure.
+    http2 = True
+    require_http2 = False
 
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    def __init__(self, workers=16):
         self._workers = workers
         self._pool = ThreadPoolExecutor(workers)
+        self._clients = []
 
     def close(self):
         self._pool.shutdown(wait=False)
+        for client in self._clients:
+            client.close()
 
     def connect(self, sn):
-        import requests
+        import httpx
 
-        session = requests.Session()
-        session.verify = False
-        # Tests fire batches of concurrent requests at one node; give the connection pool room.
-        session.mount('https://', requests.adapters.HTTPAdapter(pool_maxsize=self._workers))
-        return (session, f"https://{sn['ip']}:{sn['port_https']}/storage_rpc/v1")
+        # Tests fire batches of concurrent requests at one node.  Over HTTP/2 those share one
+        # connection; over HTTP/1.1 each needs its own, so the pool needs room for all of them.
+        client = httpx.Client(
+            http2=self.http2,
+            verify=False,
+            limits=httpx.Limits(
+                max_connections=self._workers, max_keepalive_connections=self._workers
+            ),
+        )
+        self._clients.append(client)
+        return (client, f"https://{sn['ip']}:{sn['port_https']}/storage_rpc/v1")
 
     def request(self, conn, method, payload=b'', *, timeout=DEFAULT_TIMEOUT):
         payload = _payload_bytes(payload)
         body = {'method': method, 'params': json.loads(payload) if payload else {}}
-        session, url = conn
+        client, url = conn
 
         def post():
-            r = session.post(url, json=body, timeout=timeout.total_seconds())
+            r = client.post(url, json=body, timeout=timeout.total_seconds())
+            if self.require_http2:
+                assert r.http_version == "HTTP/2", f"{url} replied over {r.http_version}"
             if r.status_code == 200:
                 return [r.content]
             return [str(r.status_code).encode(), r.content]
@@ -113,6 +129,21 @@ class HTTPS:
         return _Future(self._pool.submit(post))
 
     oxend = staticmethod(_oxend_http)
+
+
+class HTTPS1(HTTPS):
+    """The HTTPS transport speaking only HTTP/1.1."""
+
+    name = 'https1'
+    http2 = False
+
+
+class HTTPS2(HTTPS):
+    """The HTTPS transport requiring HTTP/2: it offers HTTP/1.1 as well, as clients do, but fails
+    any request that the server did not answer over HTTP/2."""
+
+    name = 'https2'
+    require_http2 = True
 
 
 # A QUIC reply to a json request is the json list [code, body]; to a bt request it is the bt list
@@ -230,4 +261,4 @@ class QUIC:
     oxend = staticmethod(_oxend_http)
 
 
-TRANSPORTS = {t.name: t for t in (HTTPS, QUIC)}
+TRANSPORTS = {t.name: t for t in (HTTPS, HTTPS1, HTTPS2, QUIC)}
