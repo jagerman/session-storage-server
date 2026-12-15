@@ -436,13 +436,17 @@ TEST_CASE("https backends", "[https]") {
                     // inactivity timeout, but falls far short of the minimum upload rate. Depending
                     // on the backend the client gets a 408, or (when the library's own timer gets
                     // there first, or it cannot answer mid-upload) its connection dropped.
+                    // uWebSockets enforces its own, stricter, 10-second window first.
+                    auto window = backend == server::HttpsBackend::uwebsockets
+                                        ? std::chrono::steady_clock::duration{10s}
+                                        : server::BODY_RECEIVE_WINDOW;
                     auto started = std::chrono::steady_clock::now();
                     auto r = cpr::Post(
                             cpr::Url{node.url("/onion_req/v2")},
                             cpr::ReadCallback{[&](char* buf, size_t& size, intptr_t) {
                                 // The client side gives up eventually, so that a backend that never
                                 // cuts it off fails the test rather than hanging it.
-                                if (std::chrono::steady_clock::now() - started > 30s)
+                                if (std::chrono::steady_clock::now() - started > window + 20s)
                                     return false;
                                 std::this_thread::sleep_for(500ms);
                                 buf[0] = 'x';
@@ -453,8 +457,8 @@ TEST_CASE("https backends", "[https]") {
                             node.http_version);
                     auto took = std::chrono::steady_clock::now() - started;
                     CHECK((r.status_code == 408 || r.status_code == 0));
-                    CHECK(took >= server::BODY_RECEIVE_WINDOW);
-                    CHECK(took < server::BODY_RECEIVE_WINDOW + 6s);
+                    CHECK(took >= window);
+                    CHECK(took < window + 6s);
                 }
 
                 SECTION("keep-alive") {

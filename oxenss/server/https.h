@@ -80,15 +80,18 @@ size_t to_sockaddr(const std::string& addr, uint16_t port, sockaddr_storage& out
 inline constexpr const char* OPENSSL_TLS12_CIPHERS =
         "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305";
 
-// Request bodies have to keep arriving at an average of at least 16 KiB/s: a connection gets
+// Request bodies have to keep arriving at an average of at least 10 KiB/s: a connection gets
 // BODY_RECEIVE_WINDOW from the start of a body to deliver BODY_RECEIVE_WINDOW_BYTES of body, and
-// another BODY_RECEIVE_WINDOW each time it does.  This is uWebSockets' own slow-loris rule (see its
-// HttpContext.h), applied by every backend: without it, a client trickling its body in a byte at a
-// time keeps resetting the libraries' inactivity timeouts, and so holds a connection (and a growing
-// body buffer) indefinitely.  A client that stops sending altogether is still left to those
-// inactivity timeouts, since this is only checked as data arrives.
-inline constexpr auto BODY_RECEIVE_WINDOW = 10s;
-inline constexpr size_t BODY_RECEIVE_WINDOW_BYTES = 16 * 1024 * 10;
+// another BODY_RECEIVE_WINDOW each time it does.  Without this, a client trickling its body in a
+// byte at a time keeps resetting the libraries' inactivity timeouts, and so holds a connection (and
+// a growing body buffer) indefinitely.  A client that stops sending altogether is still left to
+// those inactivity timeouts, since this is only checked as data arrives.
+//
+// This is a looser form of uWebSockets' own rule of 160 KiB per 10 seconds (see its HttpContext.h),
+// which is too strict for large uploads over poor mobile links.  uWebSockets hard-codes its rule,
+// so on that backend its stricter limit still applies.
+inline constexpr auto BODY_RECEIVE_WINDOW = 20s;
+inline constexpr size_t BODY_RECEIVE_WINDOW_BYTES = 200 * 1024;
 
 // The minimum upload rate above, kept for one connection.  Over HTTP/1.1 a connection carries one
 // request body at a time, but over HTTP/2 it can carry many, and the rule applies to all of them
