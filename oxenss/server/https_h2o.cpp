@@ -564,7 +564,7 @@ struct HTTPS_H2O::Impl {
         if (open_sockets == 0)
             h2o_evloop_destroy(loop);
         else
-            log::warning(
+            log::info(
                     logcat,
                     "HTTPS server shut down with {} connection(s) still open; not freeing its "
                     "event loop",
