@@ -4,22 +4,26 @@
 #include <oxenss/utils/string_utils.hpp>
 
 #include <h2o.h>
+#include <h2o/httpclient.h>
 #include <h2o/multithread.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 extern "C" {
 #include <arpa/inet.h>
@@ -43,6 +47,10 @@ namespace {
     constexpr auto shutdown_grace = 5s;
     constexpr auto shutdown_flush = 1s;
 
+    // A response body is handed to H2O this much at a time.  H2O asks for each next piece once it
+    // has written out the last, which is how progress is measured for RESPONSE_SEND_WINDOW.
+    constexpr size_t response_piece_size = 64 * 1024;
+
     // How many request bodies one HTTP/2 connection may have arriving at once.  H2O's default is
     // 1, which would queue a client's concurrent uploads behind one another.
     constexpr size_t max_streaming_uploads_per_connection = 16;
@@ -53,12 +61,60 @@ namespace {
     constexpr auto http2_idle_timeout = 60s;
 
     struct h2o_call;
+    struct request_state;
+    struct conn_state;
+
+    // A timer belonging to a connection.  The H2O timer comes first, so that the timer H2O hands to
+    // the callback is also a pointer to this.
+    struct conn_timer {
+        h2o_timer_t timer;
+        conn_state* conn;
+    };
+    static_assert(std::is_standard_layout_v<conn_timer>);
+
+    // Everything kept for one accepted connection: its minimum transfer rates and their timers, and
+    // the requests on it.  It is created when the connection is accepted and dropped from the
+    // registry when its socket closes; requests and responses still holding it after that find
+    // `sock` cleared and leave it alone.  Loop thread only.
+    struct conn_state : std::enable_shared_from_this<conn_state> {
+        HTTPS_H2O::Impl& impl;
+        // The connection's socket, or nullptr once it has closed (or if the connection could not be
+        // matched to its socket, in which case nothing here can close it or time it out).
+        h2o_socket_t* sock;
+        // This is H2O's connection object, known once a request has arrived on it.
+        h2o_conn_t* h2o_conn = nullptr;
+        // Where the connection is registered (see Impl::conns_by_addr), so that it can be removed
+        // when it closes.
+        std::string addr_key;
+        std::optional<uint64_t> id;
+        // This is the client's address, for logging, known once a request has arrived.
+        std::string remote;
+        // The minimum rates (see BODY_RECEIVE_WINDOW and RESPONSE_SEND_WINDOW), and the timers that
+        // fire when their windows run out, so that a transfer that stops altogether fails just like
+        // one that trickles.
+        TransferClock upload{BODY_RECEIVE_WINDOW, BODY_RECEIVE_WINDOW_BYTES};
+        TransferClock download{RESPONSE_SEND_WINDOW, RESPONSE_SEND_WINDOW_BYTES};
+        conn_timer upload_timer{{}, this};
+        conn_timer download_timer{{}, this};
+        // These are the requests on the connection still waiting for their responses.
+        std::unordered_set<request_state*> requests;
+        // Set once the connection has been found too slow; from then on nothing more is done for
+        // it.
+        bool failed = false;
+        // Set when the core has already logged the upload that made the connection fail.
+        bool failure_logged = false;
+
+        conn_state(HTTPS_H2O::Impl& impl, h2o_socket_t* sock);
+        ~conn_state();
+        conn_state(const conn_state&) = delete;
+        conn_state& operator=(const conn_state&) = delete;
+    };
 
     // The state of one request that needs its body read, shared between the request (which H2O
     // frees when the request completes or the client goes away) and the HttpsCall (which can
     // outlive it, if the client leaves while a worker is still busy).  Everything here except the
     // shared_ptr's own reference count is touched only on the loop thread.
-    struct request_state {
+    struct request_state : std::enable_shared_from_this<request_state> {
         HTTPS_H2O::Impl& impl;
         // The H2O request, or nullptr once H2O has freed it.
         h2o_req_t* req;
@@ -69,22 +125,43 @@ namespace {
         std::weak_ptr<h2o_call> call;
         // Set once a response has been written to `req`.
         bool responded = false;
-        // The connection's upload clock, while this request's body counts against it.
-        std::shared_ptr<UploadClock> upload_clock;
-        // H2O's id for the request's connection, which keys the connection's upload clock.
-        uint64_t conn_id;
+        // This is the connection the request arrived on.
+        std::shared_ptr<conn_state> conn;
+        // Set while this request's body counts against its connection's upload rate.
+        bool uploading = false;
+        // Set when we stopped reading the body part-way, leaving H2O waiting to hear whether we
+        // want the rest (see Impl::finish_abandoned_body()).
+        bool body_abandoned = false;
 
-        request_state(HTTPS_H2O::Impl& impl, h2o_req_t* req) :
-                impl{impl}, req{req}, conn_id{req->conn->id} {}
+        request_state(HTTPS_H2O::Impl& impl, h2o_req_t* req, std::shared_ptr<conn_state> conn) :
+                impl{impl}, req{req}, conn{std::move(conn)} {}
     };
 
     // A response, and what render() made of it, kept in the request's memory pool for as long as
     // the request lives, so that H2O can send the body and headers straight from it rather than
-    // from copies.
+    // from copies.  While the body is being sent it also tracks how much H2O has taken, which
+    // counts against the connection's minimum download rate.
     struct held_response {
         rpc::Response response;
         RenderedResponse rendered;
+        // This is the connection whose download rate the body counts against, while it is being
+        // sent.
+        std::shared_ptr<conn_state> conn;
+        // How much of the body has been handed to H2O, and how much of that H2O has not yet
+        // finished with.
+        size_t offset = 0;
+        size_t in_flight = 0;
     };
+
+    // H2O's generator for a response body sent in pieces: H2O calls `proceed` when it wants the
+    // next piece.  The generator comes first, so that the one H2O hands back is also a pointer to
+    // this.
+    struct response_generator {
+        h2o_generator_t super;
+        HTTPS_H2O::Impl* impl;
+        held_response* held;
+    };
+    static_assert(std::is_standard_layout_v<response_generator>);
 
     struct h2o_call : HttpsCall {
         std::shared_ptr<request_state> state;
@@ -196,10 +273,13 @@ struct HTTPS_H2O::Impl {
     // waits for this to reach zero: the loop can only be freed once nothing holds a timer on it.
     size_t open_sockets = 0;
     // Every request still waiting for its response, so that shutdown can fail them.
-    std::unordered_set<request_state*> live;
-    // The upload clock of each connection with a request body arriving (see UploadClock), keyed by
-    // H2O's connection id; an entry goes once the last of its connection's bodies has arrived.
-    std::unordered_map<uint64_t, std::shared_ptr<UploadClock>> upload_clocks;
+    std::unordered_map<request_state*, std::weak_ptr<request_state>> live;
+    // The state of each open connection.  H2O tells a request nothing about its socket, only the
+    // two addresses at either end, so connections are registered by those when accepted, and
+    // also by H2O's connection id once a request has arrived to look them up with.  Entries go when
+    // the socket closes.
+    std::unordered_map<std::string, std::shared_ptr<conn_state>> conns_by_addr;
+    std::unordered_map<uint64_t, std::shared_ptr<conn_state>> conns_by_id;
 
     // Our receiver on the context's inter-thread queue.  `receiving` is cleared (under the mutex)
     // once the loop thread stops taking messages; anything posted after that is dropped, since
@@ -236,11 +316,15 @@ struct HTTPS_H2O::Impl {
         // over-size request gets the same response whichever backend is running.  H2O never reads
         // more of a body than we ask it for, so its own limit is not needed to bound memory.
         globalconf.max_request_entity_size = SIZE_MAX;
-        // H2O's default here is 5 seconds.  Besides covering a request that stops arriving, it is
-        // also the longest H2O waits for a slow client to take more of a response, so a shorter
-        // one cuts off downloads over slow links sooner than uWebSockets does.
+        // This is the longest H2O lets an HTTP/1.1 connection go without progress, reading a
+        // request body or writing a response.  Our own minimum rates cover both directions, so this
+        // is only a backstop, and has to be longer than RESPONSE_SEND_WINDOW: when H2O gives up on
+        // a connection it closes it normally, which leaves the kernel still delivering whatever is
+        // queued for it, while our own timer resets it.  (The headers keep H2O's separate 10-second
+        // limit.)
         globalconf.http1.req_io_timeout =
-                std::chrono::duration_cast<std::chrono::milliseconds>(HTTPS_IDLE_TIMEOUT).count();
+                std::chrono::duration_cast<std::chrono::milliseconds>(RESPONSE_SEND_WINDOW + 10s)
+                        .count();
         globalconf.http2.idle_timeout =
                 std::chrono::duration_cast<std::chrono::milliseconds>(http2_idle_timeout).count();
         globalconf.http2.max_concurrent_streaming_requests_per_connection =
@@ -313,16 +397,30 @@ struct HTTPS_H2O::Impl {
                 continue;
             state.responded = true;
             impl.write(state.req, std::move(payload->response), payload->force_close);
+            impl.finish_abandoned_body(state);
         }
     }
 
-    // Writes `response` as the response to `req`.  Loop thread only.
+    // Asks H2O to shut `conn` down: on HTTP/2 that sends GOAWAY, so the client starts nothing new
+    // on it; on HTTP/1.1 it does nothing (a response's `http1_is_persistent` does that job).
+    // Asking twice would trip an assertion in H2O, so this only asks once.
+    static void request_shutdown(h2o_conn_t* conn) {
+        if (conn->state != H2O_CONN_STATE_SHUTDOWN)
+            conn->callbacks->request_shutdown(conn);
+    }
+
+    // Writes `response` as the response to `req`, closing the connection afterwards if
+    // `force_close`.  A body is handed to H2O in pieces, as it asks for them (see on_proceed()).
+    // Loop thread only.
     void write(h2o_req_t* req, rpc::Response response, bool force_close) {
         auto* held = static_cast<held_response*>(
                 h2o_mem_alloc_shared(&req->pool, sizeof(held_response), [](void* p) {
-                    static_cast<held_response*>(p)->~held_response();
+                    auto* held = static_cast<held_response*>(p);
+                    if (held->conn)
+                        held->conn->impl.end_download(*held);
+                    held->~held_response();
                 }));
-        new (held) held_response{std::move(response), {}};
+        new (held) held_response{std::move(response), {}, nullptr};
         held->rendered = https.render(held->response);
         const auto& rendered = held->rendered;
 
@@ -346,49 +444,270 @@ struct HTTPS_H2O::Impl {
                     value.data(),
                     value.size());
         }
-        if (force_close || https.closing())
+        if (force_close || https.closing()) {
             req->http1_is_persistent = 0;
+            request_shutdown(req->conn);
+        }
         req->res.content_length = rendered.body.size();
 
-        static h2o_generator_t generator{nullptr, nullptr};
-        h2o_start_response(req, &generator);
-        if (h2o_memis(req->input.method.base, req->input.method.len, H2O_STRLIT("HEAD"))) {
+        if (rendered.body.empty() ||
+            h2o_memis(req->input.method.base, req->input.method.len, H2O_STRLIT("HEAD"))) {
+            static h2o_generator_t no_body{nullptr, nullptr};
+            h2o_start_response(req, &no_body);
             h2o_send(req, nullptr, 0, H2O_SEND_STATE_FINAL);
+            return;
+        }
+
+        auto* gen = static_cast<response_generator*>(
+                h2o_mem_alloc_pool(&req->pool, response_generator, 1));
+        *gen = response_generator{
+                {[](h2o_generator_t* g, h2o_req_t* req) {
+                     auto& gen = *reinterpret_cast<response_generator*>(g);
+                     gen.impl->on_proceed(req, *gen.held);
+                 },
+                 // H2O calls this if it abandons the response; end_download() then runs when the
+                 // request is freed, as it does after a complete one.
+                 [](h2o_generator_t*, h2o_req_t*) {}},
+                this,
+                held};
+        held->conn = conn_for(req);
+        held->conn->download.begin();
+        arm(*held->conn, false);
+        h2o_start_response(req, &gen->super);
+        send_piece(req, *held);
+    }
+
+    // Hands H2O the next piece of `held`'s body.
+    static void send_piece(h2o_req_t* req, held_response& held) {
+        auto body = held.rendered.body;
+        auto len = std::min(response_piece_size, body.size() - held.offset);
+        auto piece = h2o_iovec_init(body.data() + held.offset, len);
+        held.offset += len;
+        held.in_flight = len;
+        h2o_send(
+                req,
+                &piece,
+                1,
+                held.offset == body.size() ? H2O_SEND_STATE_FINAL : H2O_SEND_STATE_IN_PROGRESS);
+    }
+
+    // Called when H2O has finished writing out the last piece of `held`'s body and wants the next.
+    // H2O also calls this when a write failed (as it will once a failed connection's socket is shut
+    // down), so a response on a failed connection is ended as an error here, which makes H2O give
+    // up on it and close the connection.
+    void on_proceed(h2o_req_t* req, held_response& held) {
+        auto& conn = *held.conn;
+        auto now = TransferClock::clock::now();
+        if (!conn.failed && !conn.download.received(held.in_flight, now)) {
+            log_too_slow("response", conn.remote, conn.download, now);
+            fail_connection(conn, false);
+        }
+        if (conn.failed) {
+            held.in_flight = 0;
+            h2o_send(req, nullptr, 0, H2O_SEND_STATE_ERROR);
+            return;
+        }
+        held.in_flight = 0;
+        arm(conn, false);
+        send_piece(req, held);
+    }
+
+    // Stops counting `held`'s body against its connection's download rate, once H2O has finished
+    // with the response, completely or not.
+    void end_download(held_response& held) {
+        auto& conn = *held.conn;
+        auto now = TransferClock::clock::now();
+        // The last piece went out without H2O asking for another, so it is only counted now.
+        if (!conn.failed && held.in_flight)
+            conn.download.received(held.in_flight, now);
+        conn.download.end(now);
+        arm(conn, false);
+    }
+
+    // Returns the state of `req`'s connection.
+    std::shared_ptr<conn_state> conn_for(h2o_req_t* req) {
+        if (auto it = conns_by_id.find(req->conn->id); it != conns_by_id.end())
+            return it->second;
+
+        std::shared_ptr<conn_state> conn;
+        sockaddr_storage peer{}, local{};
+        auto peer_len =
+                req->conn->callbacks->get_peername(req->conn, reinterpret_cast<sockaddr*>(&peer));
+        auto local_len =
+                req->conn->callbacks->get_sockname(req->conn, reinterpret_cast<sockaddr*>(&local));
+        if (peer_len && local_len)
+            if (auto it = conns_by_addr.find(endpoints_key(peer, peer_len, local, local_len));
+                it != conns_by_addr.end())
+                conn = it->second;
+        if (conn) {
+            conn->id = req->conn->id;
+            conns_by_id.emplace(req->conn->id, conn);
+        } else
+            // Not matched to its socket (which should not happen): it still gets the rate checks
+            // made as data moves, but nothing to close it or time it out.
+            conn = std::make_shared<conn_state>(*this, nullptr);
+        conn->h2o_conn = req->conn;
+        return conn;
+    }
+
+    // Returns the registry key of a connection, made from the addresses at either end of it.
+    static std::string endpoints_key(
+            const sockaddr_storage& peer,
+            socklen_t peer_len,
+            const sockaddr_storage& local,
+            socklen_t local_len) {
+        std::string key;
+        key.append(reinterpret_cast<const char*>(&peer), peer_len);
+        key.append(reinterpret_cast<const char*>(&local), local_len);
+        return key;
+    }
+
+    // Arms the timer for `conn`'s upload or download window, or disarms it if that window is not
+    // running.
+    void arm(conn_state& conn, bool upload) {
+        auto& clock = upload ? conn.upload : conn.download;
+        auto& timer = (upload ? conn.upload_timer : conn.download_timer).timer;
+        h2o_timer_unlink(&timer);
+        if (conn.failed || !conn.sock || !clock.active())
+            return;
+        // One past the deadline, since the window only counts as over once the deadline has
+        // passed.
+        auto wait = std::chrono::ceil<std::chrono::milliseconds>(
+                clock.deadline() - TransferClock::clock::now());
+        h2o_timer_link(loop, std::max<int64_t>(wait.count(), 0) + 1, &timer);
+    }
+
+    static void on_window_timer(conn_timer& timer, bool upload) {
+        auto& conn = *timer.conn;
+        auto& clock = upload ? conn.upload : conn.download;
+        if (conn.failed || !clock.active())
+            return;
+        auto now = TransferClock::clock::now();
+        if (now <= clock.deadline())
+            // The window moved on since the timer was set.
+            return conn.impl.arm(conn, upload);
+        if (!(upload && conn.failure_logged))
+            log_too_slow(upload ? "body" : "response", conn.remote, clock, now);
+        conn.impl.fail_connection(conn, upload);
+    }
+
+    // Cuts off a connection that was transferring too slowly, in either direction: every request on
+    // it is abandoned, and the connection is closed.  After a slow upload the client is still
+    // reading, so the requests it was uploading get a 408 and the rest a 503 before the connection
+    // shuts down (GOAWAY on HTTP/2).  After a slow download nothing written now would reach the
+    // client before everything already queued for it, so the socket is just closed.
+    void fail_connection(conn_state& conn, bool upload) {
+        if (conn.failed)
+            return;
+        conn.failed = true;
+        h2o_timer_unlink(&conn.upload_timer.timer);
+        h2o_timer_unlink(&conn.download_timer.timer);
+
+        // Writing a response can free its request, and with it the request's entry in
+        // `conn.requests`.
+        std::vector<std::shared_ptr<request_state>> requests;
+        for (auto* state : conn.requests)
+            requests.push_back(state->shared_from_this());
+        for (auto& state : requests) {
+            // Workers skip a call that is aborted, and anything they still send is dropped.
+            if (auto call = state->call.lock())
+                call->aborted = true;
+            bool was_uploading = state->uploading;
+            end_upload(*state);
+            state->reading.reset();
+            if (upload && state->req && !state->responded) {
+                state->responded = true;
+                write(state->req,
+                      was_uploading
+                              ? HTTPS::body_rejected_response(HttpsCall::BodyResult::too_slow)
+                              : error_response(http::SERVICE_UNAVAILABLE, "Connection dropped"sv),
+                      true);
+                finish_abandoned_body(*state);
+            }
+        }
+
+        if (!conn.sock)
+            return;
+        if (upload) {
+            if (conn.h2o_conn)
+                request_shutdown(conn.h2o_conn);
         } else {
-            auto body = h2o_iovec_init(rendered.body.data(), rendered.body.size());
-            h2o_send(req, &body, 1, H2O_SEND_STATE_FINAL);
+            // Closing with a zero linger time resets the connection, which frees the data queued
+            // for it at once rather than leaving the kernel still trying to deliver it.  shutdown()
+            // makes H2O notice straight away and close the socket itself.
+            int fd = h2o_socket_get_fd(conn.sock);
+            linger no_linger{1, 0};
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &no_linger, sizeof(no_linger));
+            ::shutdown(fd, SHUT_RDWR);
         }
     }
 
-    // Starts counting `state`'s body against its connection's upload clock.
-    void begin_body(request_state& state, HttpsCall& call) {
-        auto& clock = upload_clocks[state.conn_id];
-        if (!clock)
-            clock = std::make_shared<UploadClock>();
-        clock->begin();
-        call.use_upload_clock(clock);
-        state.upload_clock = clock;
-    }
-
-    // Stops counting `state`'s body against its connection's upload clock, once its body has
-    // arrived or will no longer be read.  Safe to call more than once.
-    void end_body(request_state& state) {
-        if (!state.upload_clock)
+    // Tells H2O that we want no more of `state`'s body, once it has been answered.  Until then H2O
+    // waits for us to ask for the rest, holding an HTTP/1.1 connection open until its own timeout.
+    // Ending the body this way closes an HTTP/1.1 connection once the response is out, and over
+    // HTTP/2 follows the response with RST_STREAM(NO_ERROR), which is how a server tells a client
+    // to stop sending a body it no longer needs.
+    static void finish_abandoned_body(request_state& state) {
+        if (!state.body_abandoned || !state.req || !state.responded)
             return;
-        if (state.upload_clock->end())
-            upload_clocks.erase(state.conn_id);
-        state.upload_clock.reset();
+        state.body_abandoned = false;
+        if (state.req->proceed_req)
+            state.req->proceed_req(state.req, h2o_httpclient_error_is_eos);
     }
 
-    // Adds `chunk` to the call's body, or (returning false) answers and stops reading the request
-    // if the body is too large or arriving too slowly.
+    // Starts counting `state`'s body against its connection's upload rate.
+    void begin_upload(request_state& state, HttpsCall& call) {
+        auto& conn = *state.conn;
+        conn.upload.begin();
+        state.uploading = true;
+        call.use_upload_clock(std::shared_ptr<TransferClock>{state.conn, &conn.upload});
+        arm(conn, true);
+    }
+
+    // Stops counting `state`'s body against its connection's upload rate, once its body has arrived
+    // or will no longer be read.  Safe to call more than once.
+    void end_upload(request_state& state) {
+        if (!state.uploading)
+            return;
+        state.uploading = false;
+        state.conn->upload.end();
+        arm(*state.conn, true);
+    }
+
+    // Adds `chunk` to the call's body.  If the body is too large the request is answered and
+    // reading it stops; if the connection's uploads are too slow the connection is cut off.  Either
+    // way this returns false, and the request's body is not read any further.
     bool append(request_state& state, h2o_call& call, h2o_iovec_t chunk) {
+        auto& conn = *state.conn;
         auto result = call.append_body({chunk.base, chunk.len});
-        if (result == HttpsCall::BodyResult::ok)
+        if (result == HttpsCall::BodyResult::ok) {
+            arm(conn, true);
             return true;
-        end_body(state);
-        state.reading.reset();
-        call.reply(HTTPS::body_rejected_response(result), true);
+        }
+        // We won't ask for the rest of the body; if more is coming, H2O has to be told so once the
+        // request has been answered.
+        state.body_abandoned = state.req && state.req->proceed_req;
+        switch (result) {
+            case HttpsCall::BodyResult::ok: break;
+            case HttpsCall::BodyResult::too_large:
+                end_upload(state);
+                state.reading.reset();
+                call.reply(HTTPS::body_rejected_response(HttpsCall::BodyResult::too_large), true);
+                return false;
+            case HttpsCall::BodyResult::too_slow:
+                // This runs inside H2O's body callback, where answering requests is best avoided,
+                // so the connection is failed from the timer instead, on the next pass of the loop.
+                // The core has logged it already.
+                conn.failure_logged = true;
+                state.reading.reset();
+                if (conn.sock) {
+                    h2o_timer_unlink(&conn.upload_timer.timer);
+                    h2o_timer_link(loop, 0, &conn.upload_timer.timer);
+                } else {
+                    fail_connection(conn, true);
+                }
+                return false;
+        }
         return false;
     }
 
@@ -408,12 +727,21 @@ struct HTTPS_H2O::Impl {
                                  req->conn, reinterpret_cast<sockaddr*>(&peer)) != 0;
         request.set_remote(have_peer ? reinterpret_cast<const sockaddr*>(&peer) : nullptr);
 
+        auto conn = conn_for(req);
+        if (conn->remote.empty())
+            conn->remote = request.remote_addr;
+        if (conn->failed) {
+            // A request the client sent before it heard that we gave up on the connection.
+            write(req, error_response(http::SERVICE_UNAVAILABLE, "Connection dropped"sv), true);
+            return;
+        }
+
         if (auto immediate = https.on_headers(request)) {
             write(req, std::move(immediate->response), immediate->force_close);
             return;
         }
 
-        auto state = std::make_shared<request_state>(*this, req);
+        auto state = std::make_shared<request_state>(*this, req, conn);
         auto* hook = static_cast<request_hook*>(
                 h2o_mem_alloc_shared(&req->pool, sizeof(request_hook), [](void* p) {
                     auto* hook = static_cast<request_hook*>(p);
@@ -421,19 +749,20 @@ struct HTTPS_H2O::Impl {
                     hook->~request_hook();
                 }));
         new (hook) request_hook{state};
-        live.insert(state.get());
+        live.emplace(state.get(), state);
+        conn->requests.insert(state.get());
 
         auto call = std::make_shared<h2o_call>(https, state);
         call->request = std::move(request);
         state->call = call;
-        begin_body(*state, *call);
+        begin_upload(*state, *call);
 
         // Whatever of the body has arrived so far is in req->entity.
         if (!append(*state, *call, req->entity))
             return;
         if (!req->proceed_req) {
             // The body was complete before we were called.
-            end_body(*state);
+            end_upload(*state);
             https.dispatch(std::move(call));
             return;
         }
@@ -451,13 +780,22 @@ struct HTTPS_H2O::Impl {
 
     void on_body(request_state& state, bool is_end_stream) {
         auto call = state.reading;
-        if (!call || !state.req)
+        if (!state.req)
             return;
+        if (!call) {
+            // More body for a request we have stopped reading: another stream's slow upload got
+            // the connection cut off while this one was uploading too.
+            if (!is_end_stream) {
+                state.body_abandoned = true;
+                finish_abandoned_body(state);
+            }
+            return;
+        }
         auto* req = state.req;
         if (!append(state, *call, req->entity))
             return;
         if (is_end_stream) {
-            end_body(state);
+            end_upload(state);
             state.reading.reset();
             https.dispatch(std::move(call));
             return;
@@ -469,9 +807,10 @@ struct HTTPS_H2O::Impl {
     // Called (on the loop thread) when H2O frees a request we were tracking: either it has been
     // answered, or the client went away.
     void on_request_gone(request_state& state) {
-        end_body(state);
+        end_upload(state);
         state.req = nullptr;
         live.erase(&state);
+        state.conn->requests.erase(&state);
         if (!state.responded) {
             if (auto call = state.call.lock())
                 call->aborted = true;
@@ -485,10 +824,39 @@ struct HTTPS_H2O::Impl {
         auto& impl = *static_cast<Impl*>(listener->data);
         while (auto* sock = h2o_evloop_socket_accept(listener)) {
             impl.open_sockets++;
-            sock->on_close.cb = [](void* data) { static_cast<Impl*>(data)->open_sockets--; };
-            sock->on_close.data = &impl;
+            auto conn = std::make_shared<conn_state>(impl, sock);
+            sockaddr_storage peer{}, local{};
+            auto peer_len = h2o_socket_getpeername(sock, reinterpret_cast<sockaddr*>(&peer));
+            auto local_len = h2o_socket_getsockname(sock, reinterpret_cast<sockaddr*>(&local));
+            // A connection whose addresses can't be read can't be found by its requests, but is
+            // still registered (under a key no request can produce) so that it is kept until it
+            // closes.
+            conn->addr_key = peer_len && local_len
+                                   ? endpoints_key(peer, peer_len, local, local_len)
+                                   : fmt::format("#{}", reinterpret_cast<uintptr_t>(sock));
+            sock->on_close.cb = [](void* data) {
+                auto& conn = *static_cast<conn_state*>(data);
+                conn.impl.open_sockets--;
+                conn.impl.on_connection_closed(conn);
+            };
+            sock->on_close.data = conn.get();
+            auto key = conn->addr_key;
+            impl.conns_by_addr[std::move(key)] = std::move(conn);
             h2o_accept(&impl.accept_ctx, sock);
         }
+    }
+
+    // Called when a connection's socket closes.
+    void on_connection_closed(conn_state& conn) {
+        conn.sock = nullptr;
+        conn.h2o_conn = nullptr;
+        h2o_timer_unlink(&conn.upload_timer.timer);
+        h2o_timer_unlink(&conn.download_timer.timer);
+        // Held here because dropping the registry entries may drop the last other reference.
+        auto keep = conn.shared_from_this();
+        if (conn.id)
+            conns_by_id.erase(*conn.id);
+        conns_by_addr.erase(conn.addr_key);
     }
 
     template <typename Pred>
@@ -550,7 +918,12 @@ struct HTTPS_H2O::Impl {
         if (!live.empty())
             log::debug(
                     logcat, "failing {} HTTPS requests still in flight at shutdown", live.size());
-        for (auto* state : std::vector<request_state*>(live.begin(), live.end())) {
+        // Writing a response can free its request, and with it the request's entry in `live`.
+        std::vector<std::shared_ptr<request_state>> in_flight;
+        for (auto& [ptr, weak] : live)
+            if (auto state = weak.lock())
+                in_flight.push_back(std::move(state));
+        for (auto& state : in_flight) {
             if (state->req && !state->responded) {
                 state->responded = true;
                 write(state->req,
@@ -639,6 +1012,20 @@ struct HTTPS_H2O::Impl {
 };
 
 namespace {
+
+    conn_state::conn_state(HTTPS_H2O::Impl& impl, h2o_socket_t* sock) : impl{impl}, sock{sock} {
+        h2o_timer_init(&upload_timer.timer, [](h2o_timer_t* t) {
+            HTTPS_H2O::Impl::on_window_timer(*reinterpret_cast<conn_timer*>(t), true);
+        });
+        h2o_timer_init(&download_timer.timer, [](h2o_timer_t* t) {
+            HTTPS_H2O::Impl::on_window_timer(*reinterpret_cast<conn_timer*>(t), false);
+        });
+    }
+
+    conn_state::~conn_state() {
+        h2o_timer_unlink(&upload_timer.timer);
+        h2o_timer_unlink(&download_timer.timer);
+    }
 
     h2o_call::~h2o_call() {
         if (replied || aborted)

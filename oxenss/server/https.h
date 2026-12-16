@@ -82,15 +82,17 @@ inline constexpr const char* OPENSSL_TLS12_CIPHERS =
 
 // An HTTP/1.1 connection that sends nothing for this long, part-way through a request or while idle
 // between requests, is dropped.  This is uWebSockets' timeout, which it hard-codes
-// (HTTP_IDLE_TIMEOUT_S in its HttpContext.h); the other backends are set to match it.
+// (HTTP_IDLE_TIMEOUT_S in its HttpContext.h), and libmicrohttpd is set to match it; on those
+// backends it is also what catches an upload that stops altogether, since the minimum upload rate
+// is only checked as data arrives.  H2O has the same 10 seconds for headers, and enforces the
+// minimum rates with timers of its own.
 inline constexpr auto HTTPS_IDLE_TIMEOUT = 10s;
 
-// Request bodies have to keep arriving at an average of at least 10 KiB/s: a connection gets
-// BODY_RECEIVE_WINDOW from the start of a body to deliver BODY_RECEIVE_WINDOW_BYTES of body, and
-// another BODY_RECEIVE_WINDOW each time it does.  Without this, a client trickling its body in a
-// byte at a time keeps resetting the libraries' inactivity timeouts, and so holds a connection (and
-// a growing body buffer) indefinitely.  A client that stops sending altogether is still left to
-// those inactivity timeouts, since this is only checked as data arrives.
+// Request bodies have to arrive at an average of at least 10 KiB/s: a connection has
+// BODY_RECEIVE_WINDOW of upload time to deliver BODY_RECEIVE_WINDOW_BYTES of body, and then another
+// BODY_RECEIVE_WINDOW each time it does (see TransferClock).  Without this, a client trickling its
+// body in a byte at a time keeps resetting the libraries' inactivity timeouts, and so holds a
+// connection (and a growing body buffer) indefinitely.
 //
 // This is a looser form of uWebSockets' own rule of 160 KiB per 10 seconds (see its HttpContext.h),
 // which is too strict for large uploads over poor mobile links.  uWebSockets hard-codes its rule,
@@ -98,40 +100,72 @@ inline constexpr auto HTTPS_IDLE_TIMEOUT = 10s;
 inline constexpr auto BODY_RECEIVE_WINDOW = 20s;
 inline constexpr size_t BODY_RECEIVE_WINDOW_BYTES = 200 * 1024;
 
-// The minimum upload rate above, kept for one connection.  Over HTTP/1.1 a connection carries one
-// request body at a time, but over HTTP/2 it can carry many, and the rule applies to all of them
-// together: a client sending several requests at once over a slow link is sharing its bandwidth
-// between them and is not cut off for it, while a client trickling into many streams at once is
-// still too slow in total.  Not thread-safe; a backend only uses it from its own event loop thread.
-class UploadClock {
+// Responses have to be taken by the client at the same 10 KiB/s minimum, counted the same way.  The
+// window is longer than for uploads because progress is only seen when the kernel takes more of a
+// response, which happens in bursts as the socket's send buffer drains, so a client reading
+// steadily can still go a while between them.  Only the H2O backend applies this.
+inline constexpr auto RESPONSE_SEND_WINDOW = 30s;
+inline constexpr size_t RESPONSE_SEND_WINDOW_BYTES = 300 * 1024;
+
+// A minimum transfer rate, kept for one connection in one direction: the connection has `window`
+// of transfer time to move `window_bytes`, and another `window` each time it does.  Transfer time
+// only counts while at least one transfer (a request body arriving, or a response being sent) is in
+// progress on the connection; when the last one finishes the window pauses, and the next transfer
+// resumes it where it left off.  Over HTTP/2 a connection carries many transfers at once, and they
+// all count together: a client sending several requests at once over a slow link is sharing its
+// bandwidth between them and is not cut off for it, while a client trickling into many streams at
+// once is still too slow in total.  Pausing rather than restarting the window means that a client
+// cannot dodge the rule by trickling its data into a series of separate requests.
+//
+// Not thread-safe; a backend only uses it from its own event loop thread.
+class TransferClock {
   public:
     using clock = std::chrono::steady_clock;
 
-    // Notes that a request body has started arriving on the connection, starting the window if no
-    // other body was arriving already.
+    TransferClock(clock::duration window, size_t window_bytes);
+
+    // Notes that a transfer has started on the connection, resuming the window if no other was in
+    // progress.
     void begin(clock::time_point now = clock::now());
 
-    // Notes that a body has finished arriving, or will no longer be read.  Returns true if no body
-    // is arriving any more.
-    bool end();
+    // Notes that a transfer has finished, or been abandoned.  Returns true, after pausing the
+    // window, if no transfer is in progress any more.
+    bool end(clock::time_point now = clock::now());
 
-    // Records `bytes` more of a body arriving at `now`.  Returns false if the connection's bodies
-    // have been arriving too slowly.
+    // Records `bytes` more of a transfer at `now`.  Returns false if the connection's window ran
+    // out before it moved the window's worth of bytes.
     bool received(size_t bytes, clock::time_point now = clock::now());
 
+    // Whether any transfer is in progress, and so whether the window is running.
+    bool active() const { return active_ > 0; }
+
+    // When the current window runs out.  Only meaningful while active().
+    clock::time_point deadline() const { return deadline_; }
+
     // These describe the current window, for logging a connection that was too slow: the bytes
-    // received in it, when it started, and when bytes last arrived (its start, if none have).
-    size_t window_bytes() const { return window_bytes_; }
-    clock::time_point window_start() const { return window_start_; }
-    clock::time_point last_received() const { return last_received_; }
+    // moved in it, how much transfer time it has used, and when bytes last moved.
+    size_t window_bytes() const { return bytes_; }
+    clock::duration elapsed(clock::time_point now = clock::now()) const;
+    clock::time_point last_progress() const { return last_progress_; }
 
   private:
-    int arriving_ = 0;
+    clock::duration window_;
+    size_t threshold_;
+    int active_ = 0;
+    // The window's remaining time while paused, and when it runs out while running.
+    clock::duration remaining_;
     clock::time_point deadline_;
-    clock::time_point window_start_;
-    clock::time_point last_received_;
-    size_t window_bytes_ = 0;
+    size_t bytes_ = 0;
+    clock::time_point last_progress_;
 };
+
+// Logs, as a warning, that a connection from `remote` was moving `what` ("body" or "response") too
+// slowly, with the rate it managed in its current window.
+void log_too_slow(
+        std::string_view what,
+        std::string_view remote,
+        const TransferClock& clock,
+        TransferClock::clock::time_point now);
 
 // A request as seen by the backend-independent core: the backend fills in everything except
 // `body` when the request line and headers have arrived, then appends to `body` as it streams
@@ -184,16 +218,18 @@ struct HttpsCall : std::enable_shared_from_this<HttpsCall> {
     enum class BodyResult { ok, too_large, too_slow };
 
     // Adds `chunk` to `request.body`, unless that would take the body over MAX_REQUEST_BODY_SIZE or
-    // the connection's bodies are arriving too slowly (see UploadClock).  A rejection is logged,
+    // the connection's bodies are arriving too slowly (see TransferClock).  A rejection is logged,
     // and the backend then answers with HTTPS::body_rejected_response(), or drops the connection if
     // it cannot answer mid-upload.  Called by the backend, on its loop thread, as each piece of the
     // body arrives.
     BodyResult append_body(std::string_view chunk);
 
-    // Counts this call's body against `clock`, which a backend serving HTTP/2 shares between the
-    // requests of one connection, instead of against a clock of the call's own.  Must be called
-    // before any body is appended; the backend calls begin() and end() on the shared clock itself.
-    void use_upload_clock(std::shared_ptr<UploadClock> clock) { upload_clock_ = std::move(clock); }
+    // Counts this call's body against `clock`, which a backend shares between the requests of one
+    // connection, instead of against a clock of the call's own.  Must be called before any body is
+    // appended; the backend calls begin() and end() on the shared clock itself.
+    void use_upload_clock(std::shared_ptr<TransferClock> clock) {
+        upload_clock_ = std::move(clock);
+    }
 
     HttpsCall(const HttpsCall&) = delete;
     HttpsCall(HttpsCall&&) = delete;
@@ -211,7 +247,8 @@ struct HttpsCall : std::enable_shared_from_this<HttpsCall> {
     virtual void send(rpc::Response response, bool force_close) = 0;
 
   private:
-    std::shared_ptr<UploadClock> upload_clock_ = std::make_shared<UploadClock>();
+    std::shared_ptr<TransferClock> upload_clock_ =
+            std::make_shared<TransferClock>(BODY_RECEIVE_WINDOW, BODY_RECEIVE_WINDOW_BYTES);
 };
 
 // A response ready to be written by a backend: the status, the complete header list (including

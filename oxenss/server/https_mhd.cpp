@@ -96,7 +96,23 @@ namespace {
     struct req_ctx {
         std::shared_ptr<MhdConn> conn;
         std::shared_ptr<mhd_call> call;
+        // This is the connection's upload clock, held while this request's body counts against it.
+        std::shared_ptr<TransferClock> upload_clock;
+
+        // Stops counting this request's body against its connection's upload clock, once the body
+        // has arrived or will no longer be read.  Safe to call more than once.
+        void end_upload() {
+            if (upload_clock) {
+                upload_clock->end();
+                upload_clock.reset();
+            }
+        }
     };
+
+    // What we keep in libmicrohttpd's per-connection `socket_context` slot: the connection's
+    // upload clock, which lives as long as the connection so that its window carries over between
+    // the requests sent on it.
+    using conn_ctx = std::shared_ptr<TransferClock>;
 
     // Chosen to match the uWebSockets backend's policy (see https_uws.cpp): TLS 1.2/1.3 only,
     // ECDHE-ECDSA with our P-256 certificate, AES-128-GCM or ChaCha20-Poly1305 at the client's
@@ -230,12 +246,20 @@ MHD_Result HTTPS_MHD::on_request(
             std::lock_guard lock{conns_mutex_};
             conns_.insert(mconn);
         }
-        ctx = new req_ctx{mconn, nullptr};
+        ctx = new req_ctx{mconn, nullptr, nullptr};
         if (immediate) {
             mconn->pending = std::move(immediate);
         } else {
             ctx->call = std::make_shared<mhd_call>(*this, mconn);
             ctx->call->request = std::move(req);
+            const auto* conn_info =
+                    MHD_get_connection_info(conn, MHD_CONNECTION_INFO_SOCKET_CONTEXT);
+            if (auto* clock =
+                        conn_info ? static_cast<conn_ctx*>(conn_info->socket_context) : nullptr) {
+                ctx->upload_clock = *clock;
+                ctx->upload_clock->begin();
+                ctx->call->use_upload_clock(ctx->upload_clock);
+            }
         }
         *req_cls = ctx;
         return MHD_YES;
@@ -264,6 +288,7 @@ MHD_Result HTTPS_MHD::on_request(
     if (auto call = std::move(ctx->call)) {
         // Body complete.  Park the connection and hand the request off; the response comes back
         // through MhdConn::deliver(), which resumes us and we land in the block below.
+        ctx->end_upload();
         if (call->too_large) {
             call->reply(body_rejected_response(HttpsCall::BodyResult::too_large), true);
         } else {
@@ -310,6 +335,7 @@ void HTTPS_MHD::on_completed(void** req_cls, MHD_RequestTerminationCode code) {
                 static_cast<int>(code));
         ctx->call->aborted = true;
     }
+    ctx->end_upload();
     {
         std::lock_guard lock{conns_mutex_};
         conns_.erase(ctx->conn);
@@ -361,12 +387,23 @@ MHD_Daemon* HTTPS_MHD::start_daemon(const std::string& addr, uint16_t port, bool
     auto logger = [](void* cls, const char* fmt, va_list ap) {
         static_cast<HTTPS_MHD*>(cls)->on_log(fmt, ap);
     };
+    auto connection = [](void* /*cls*/,
+                         MHD_Connection* /*conn*/,
+                         void** socket_context,
+                         MHD_ConnectionNotificationCode code) {
+        if (code == MHD_CONNECTION_NOTIFY_STARTED)
+            *socket_context = new conn_ctx{std::make_shared<TransferClock>(
+                    BODY_RECEIVE_WINDOW, BODY_RECEIVE_WINDOW_BYTES)};
+        else if (code == MHD_CONNECTION_NOTIFY_CLOSED)
+            delete static_cast<conn_ctx*>(*socket_context);
+    };
 
     MHD_OptionItem opts[] = {
             // First, so that complaints about any of the options below reach our log too.
             {MHD_OPTION_EXTERNAL_LOGGER, fn_ptr(+logger), this},
             {MHD_OPTION_SOCK_ADDR, 0, &ss},
             {MHD_OPTION_NOTIFY_COMPLETED, fn_ptr(+completed), this},
+            {MHD_OPTION_NOTIFY_CONNECTION, fn_ptr(+connection), this},
             {MHD_OPTION_CONNECTION_TIMEOUT, static_cast<intptr_t>(connection_timeout_s), nullptr},
             {MHD_OPTION_CONNECTION_MEMORY_LIMIT,
              static_cast<intptr_t>(connection_memory_limit),

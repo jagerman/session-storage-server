@@ -188,31 +188,59 @@ void HttpsRequest::set_remote(std::span<const uint8_t> raw) {
     }
 }
 
-void UploadClock::begin(clock::time_point now) {
-    if (arriving_++ == 0) {
-        window_start_ = last_received_ = now;
-        deadline_ = now + BODY_RECEIVE_WINDOW;
-        window_bytes_ = 0;
+TransferClock::TransferClock(clock::duration window, size_t window_bytes) :
+        window_{window}, threshold_{window_bytes}, remaining_{window} {}
+
+void TransferClock::begin(clock::time_point now) {
+    if (active_++ == 0) {
+        deadline_ = now + remaining_;
+        last_progress_ = now;
     }
 }
 
-bool UploadClock::end() {
-    if (arriving_ > 0)
-        --arriving_;
-    return arriving_ == 0;
+bool TransferClock::end(clock::time_point now) {
+    if (active_ == 0)
+        return true;
+    if (--active_ > 0)
+        return false;
+    remaining_ = std::max(deadline_ - now, clock::duration::zero());
+    return true;
 }
 
-bool UploadClock::received(size_t bytes, clock::time_point now) {
+bool TransferClock::received(size_t bytes, clock::time_point now) {
     if (now > deadline_)
         return false;
-    window_bytes_ += bytes;
-    last_received_ = now;
-    if (window_bytes_ >= BODY_RECEIVE_WINDOW_BYTES) {
-        window_start_ = now;
-        deadline_ = now + BODY_RECEIVE_WINDOW;
-        window_bytes_ = 0;
+    bytes_ += bytes;
+    last_progress_ = now;
+    if (bytes_ >= threshold_) {
+        bytes_ = 0;
+        remaining_ = window_;
+        deadline_ = now + window_;
     }
     return true;
+}
+
+TransferClock::clock::duration TransferClock::elapsed(clock::time_point now) const {
+    return window_ - (active_ > 0 ? deadline_ - now : remaining_);
+}
+
+void log_too_slow(
+        std::string_view what,
+        std::string_view remote,
+        const TransferClock& clock,
+        TransferClock::clock::time_point now) {
+    // A window only runs out after its full length, so this is never zero when it matters; the
+    // floor just keeps the division safe.
+    std::chrono::duration<double> elapsed =
+            std::max(clock.elapsed(now), TransferClock::clock::duration{1ms});
+    log::warning(
+            logcat,
+            "HTTPS {} from {} too slow: {}/s over {} (last data {} ago), dropping",
+            what,
+            remote,
+            util::get_human_readable_bytes(clock.window_bytes() / elapsed.count()),
+            util::short_duration(elapsed),
+            util::short_duration(now - clock.last_progress()));
 }
 
 HttpsCall::BodyResult HttpsCall::append_body(std::string_view chunk) {
@@ -225,18 +253,9 @@ HttpsCall::BodyResult HttpsCall::append_body(std::string_view chunk) {
                 MAX_REQUEST_BODY_SIZE);
         return BodyResult::too_large;
     }
-    auto now = UploadClock::clock::now();
-    if (auto& clock = *upload_clock_; !clock.received(chunk.size(), now)) {
-        // The window is always longer than BODY_RECEIVE_WINDOW by now, so this never divides by
-        // zero.
-        std::chrono::duration<double> elapsed = now - clock.window_start();
-        log::warning(
-                logcat,
-                "HTTPS body from {} too slow: {}/s over {} (last data {} ago), dropping",
-                request.remote_addr,
-                util::get_human_readable_bytes(clock.window_bytes() / elapsed.count()),
-                util::short_duration(elapsed),
-                util::short_duration(now - clock.last_received()));
+    auto now = TransferClock::clock::now();
+    if (!upload_clock_->received(chunk.size(), now)) {
+        log_too_slow("body", request.remote_addr, *upload_clock_, now);
         return BodyResult::too_slow;
     }
     request.body += chunk;

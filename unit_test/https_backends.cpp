@@ -363,71 +363,96 @@ TEST_CASE("https binding", "[https]") {
     }
 }
 
-TEST_CASE("https upload clock", "[https]") {
-    using server::BODY_RECEIVE_WINDOW;
-    using server::BODY_RECEIVE_WINDOW_BYTES;
-    const auto t0 = server::UploadClock::clock::now();
+TEST_CASE("https transfer clock", "[https]") {
+    constexpr auto W = 20s;
+    constexpr size_t BYTES = 1000;
+    const auto t0 = server::TransferClock::clock::now();
+    server::TransferClock c{W, BYTES};
 
-    SECTION("a body must deliver a window's worth of bytes within the window") {
-        server::UploadClock c;
+    SECTION("a transfer must move a window's worth of bytes within the window") {
         c.begin(t0);
-        CHECK(c.received(1000, t0 + 5s));
-        CHECK(c.received(1000, t0 + BODY_RECEIVE_WINDOW));
-        CHECK_FALSE(c.received(1, t0 + BODY_RECEIVE_WINDOW + 1ms));
+        CHECK(c.received(100, t0 + 5s));
+        CHECK(c.received(100, t0 + W));
+        CHECK_FALSE(c.received(1, t0 + W + 1ms));
     }
 
     SECTION("each window's worth of bytes extends the deadline from when it arrived") {
-        server::UploadClock c;
         c.begin(t0);
-        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES, t0 + 3s));
-        CHECK(c.received(1, t0 + 3s + BODY_RECEIVE_WINDOW));
-        CHECK_FALSE(c.received(1, t0 + 3s + BODY_RECEIVE_WINDOW + 1ms));
+        CHECK(c.received(BYTES, t0 + 3s));
+        CHECK(c.deadline() == t0 + 3s + W);
+        CHECK(c.received(1, t0 + 3s + W));
+        CHECK_FALSE(c.received(1, t0 + 3s + W + 1ms));
     }
 
-    SECTION("the bodies of one connection count together") {
-        // Two requests sharing a slow connection: neither alone delivers a window's worth, but
+    SECTION("the transfers of one connection count together") {
+        // Two requests sharing a slow connection: neither alone moves a window's worth, but
         // together they do, so neither is cut off.
-        server::UploadClock c;
         c.begin(t0);
         c.begin(t0 + 1s);
-        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES / 2, t0 + 4s));
-        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES / 2, t0 + 5s));
-        CHECK(c.received(1, t0 + 5s + BODY_RECEIVE_WINDOW));
-        CHECK_FALSE(c.end());
-        CHECK(c.end());
+        CHECK(c.received(BYTES / 2, t0 + 4s));
+        CHECK(c.received(BYTES / 2, t0 + 5s));
+        CHECK(c.received(1, t0 + 5s + W));
+        CHECK_FALSE(c.end(t0 + 6s));
+        CHECK(c.active());
+        CHECK(c.end(t0 + 7s));
+        CHECK_FALSE(c.active());
     }
 
-    SECTION("an idle connection starts a fresh window with its next body") {
-        server::UploadClock c;
+    SECTION("the window pauses between transfers instead of starting again") {
+        // A transfer that takes 15s to move far less than a window's worth uses up 15s of the
+        // window; an hour later, the next transfer only gets the 5s that are left.
         c.begin(t0);
-        CHECK(c.end());
-        auto t1 = t0 + 60s;
+        CHECK(c.received(10, t0 + 15s));
+        CHECK(c.end(t0 + 15s));
+        auto t1 = t0 + 1h;
         c.begin(t1);
-        CHECK(c.received(1, t1 + BODY_RECEIVE_WINDOW));
-        CHECK_FALSE(c.received(1, t1 + BODY_RECEIVE_WINDOW + 1ms));
+        CHECK(c.deadline() == t1 + 5s);
+        CHECK(c.received(10, t1 + 5s));
+        CHECK_FALSE(c.received(10, t1 + 5s + 1ms));
+    }
+
+    SECTION("a window that ran out while paused is still out when resumed") {
+        c.begin(t0);
+        CHECK(c.end(t0 + W + 5s));
+        auto t1 = t0 + 1h;
+        c.begin(t1);
+        CHECK_FALSE(c.received(1, t1 + 1ms));
+    }
+
+    SECTION("a window's worth of bytes refills the paused time too") {
+        c.begin(t0);
+        CHECK(c.received(BYTES, t0 + 15s));
+        CHECK(c.end(t0 + 16s));
+        auto t1 = t0 + 1h;
+        c.begin(t1);
+        CHECK(c.deadline() == t1 + W - 1s);
     }
 
     SECTION("the current window is reported for logging") {
-        server::UploadClock c;
         c.begin(t0);
-        CHECK(c.window_start() == t0);
-        CHECK(c.last_received() == t0);
-        CHECK(c.received(1000, t0 + 2s));
-        CHECK(c.received(500, t0 + 3s));
-        CHECK(c.window_bytes() == 1500);
-        CHECK(c.window_start() == t0);
-        CHECK(c.last_received() == t0 + 3s);
+        CHECK(c.last_progress() == t0);
+        CHECK(c.elapsed(t0 + 2s) == 2s);
+        CHECK(c.received(100, t0 + 2s));
+        CHECK(c.received(50, t0 + 3s));
+        CHECK(c.window_bytes() == 150);
+        CHECK(c.last_progress() == t0 + 3s);
+
+        // Paused time does not count as elapsed.
+        CHECK(c.end(t0 + 4s));
+        CHECK(c.elapsed(t0 + 1h) == 4s);
+        c.begin(t0 + 1h);
+        CHECK(c.elapsed(t0 + 1h + 1s) == 5s);
 
         // A window's worth of bytes starts a new window.
-        CHECK(c.received(BODY_RECEIVE_WINDOW_BYTES, t0 + 4s));
+        CHECK(c.received(BYTES, t0 + 1h + 2s));
         CHECK(c.window_bytes() == 0);
-        CHECK(c.window_start() == t0 + 4s);
-        CHECK(c.last_received() == t0 + 4s);
+        CHECK(c.elapsed(t0 + 1h + 2s) == 0s);
+        CHECK(c.last_progress() == t0 + 1h + 2s);
 
         // Bytes refused for arriving too late are not counted.
-        CHECK_FALSE(c.received(100, t0 + 4s + BODY_RECEIVE_WINDOW + 1ms));
+        CHECK_FALSE(c.received(100, t0 + 1h + 2s + W + 1ms));
         CHECK(c.window_bytes() == 0);
-        CHECK(c.last_received() == t0 + 4s);
+        CHECK(c.last_progress() == t0 + 1h + 2s);
     }
 }
 
@@ -559,12 +584,15 @@ TEST_CASE("https backends", "[https]") {
                 }
 
                 SECTION("a body that stops arriving is cut off") {
-                    // A client that sends part of a body and then nothing is left to each library's
-                    // inactivity timeout, which every backend sets to HTTPS_IDLE_TIMEOUT
+                    // Over HTTP/1.1, a client that sends part of a body and then nothing is cut off
+                    // by each library's own timer, which is HTTPS_IDLE_TIMEOUT for each of them
                     // (uWebSockets' only checks every 4 seconds, so it can be up to that late).
-                    // HTTP/2 stalls are governed by H2O's HTTP/2 idle timer instead, so this covers
-                    // HTTP/1.1 only.
-                    if (!node.http2()) {
+                    // Over HTTP/2 the minimum upload rate's timer does it, once the window runs
+                    // out.
+                    auto expected = node.http2() ? std::chrono::steady_clock::
+                                                           duration{server::BODY_RECEIVE_WINDOW}
+                                                 : server::HTTPS_IDLE_TIMEOUT;
+                    {
                         bool sent = false;
                         CURL* curl = curl_easy_init();
                         auto url = node.url("/onion_req/v2");
@@ -573,7 +601,7 @@ TEST_CASE("https backends", "[https]") {
                         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t{1000});
                         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
                         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-                        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+                        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, node.http_version);
                         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 40L);
                         // Sends 10 bytes of the promised 1000, then pauses the upload for good.
                         curl_easy_setopt(
@@ -599,8 +627,8 @@ TEST_CASE("https backends", "[https]") {
                         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
                         curl_easy_cleanup(curl);
                         CHECK((rc != CURLE_OK || code != 200));
-                        CHECK(took >= server::HTTPS_IDLE_TIMEOUT);
-                        CHECK(took < server::HTTPS_IDLE_TIMEOUT + 6s);
+                        CHECK(took >= expected);
+                        CHECK(took < expected + 6s);
                     }
                 }
 
@@ -788,6 +816,57 @@ TEST_CASE("http client", "[https]") {
     }
 }
 
+// The upload window pauses between requests rather than starting again, so a client can't get
+// around the minimum rate by trickling its data into a series of requests on one connection: the
+// second request only gets what the first left of the window.
+TEST_CASE("https backend - the upload window carries over between requests", "[https]") {
+    for (auto backend : server::available_https_backends()) {
+        // uWebSockets applies its own fixed rule to each request (see BODY_RECEIVE_WINDOW).
+        if (backend == server::HttpsBackend::uwebsockets)
+            continue;
+        for (const auto& version : http_versions(backend)) {
+            DYNAMIC_SECTION("backend " << to_string(backend) << " over " << version_name(version)) {
+                test_node node{backend};
+                node.http_version = version;
+
+                constexpr auto first_takes = 12s;
+                test_request req{node, "/storage_rpc/v1"};
+                std::chrono::steady_clock::time_point started;
+                bool finish = true;
+                // A byte every half second; the first request stops after `first_takes`, while the
+                // second one would go on until the test gives up on it.
+                req.upload([&](char* buf, size_t& size) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (finish && now - started >= first_takes) {
+                        size = 0;
+                        return true;
+                    }
+                    if (now - started > first_takes + 20s)
+                        return false;
+                    std::this_thread::sleep_for(500ms);
+                    buf[0] = 'x';
+                    size = 1;
+                    return true;
+                });
+
+                started = std::chrono::steady_clock::now();
+                auto first = req.perform();
+                // The body is nonsense, but it arrived, and that is all that matters here.
+                CHECK(first.status_code == 400);
+
+                finish = false;
+                started = std::chrono::steady_clock::now();
+                auto second = req.perform();
+                auto took = std::chrono::steady_clock::now() - started;
+                CHECK((second.error != CURLE_OK || second.status_code == 408));
+                auto left = server::BODY_RECEIVE_WINDOW - first_takes;
+                CHECK(took >= left);
+                CHECK(took < left + 5s);
+            }
+        }
+    }
+}
+
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
 
 // uWebSockets keeps its event loop in a thread_local, freed when the server thread exits, but a
@@ -807,6 +886,144 @@ TEST_CASE("https backend - uWebSockets drops work handed to it after shutdown", 
 #endif
 
 #ifdef OXENSS_HTTPS_H2O
+
+// A storage RPC request for a method whose name is `size` bytes long.  Nothing answers to that
+// name, and the error echoes it back, which makes a response of about the same size: the tests' way
+// of getting a large response out of a node with nothing stored.
+std::string big_response_request(size_t size) {
+    return R"({"method":")" + std::string(size, 'x') + R"(","params":{}})";
+}
+
+// Sets a small receive buffer on curl's socket before it connects, so that a client reading slowly
+// does not have megabytes queued up in its own kernel.
+int small_receive_buffer(void*, curl_socket_t fd, curlsocktype) {
+    int size = 16 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    return CURL_SOCKOPT_OK;
+}
+
+// Several uploads on one HTTP/2 connection, each sending a byte every half second: far too slow
+// together, so the connection is cut off once its upload window runs out, and every one of them
+// fails at once rather than each waiting for its own next byte.
+TEST_CASE("https backend - H2O fails every slow upload on a connection together", "[https]") {
+    if (!client_has_http2())
+        SKIP("the client's libcurl has no HTTP/2 support");
+    test_node node{server::HttpsBackend::h2o};
+    node.http_version = CURL_HTTP_VERSION_2TLS;
+
+    constexpr int count = 4;
+    struct trickle {
+        std::chrono::steady_clock::time_point next;
+    };
+    std::deque<test_request> reqs;
+    std::array<trickle, count> trickles;
+    http::curl_multi_ptr multi{curl_multi_init()};
+    // Waiting for the first connection's HTTP/2 negotiation, and allowing only one, puts every
+    // request on the same connection.
+    curl_multi_setopt(multi.get(), CURLMOPT_MAX_HOST_CONNECTIONS, 1L);
+    for (int i = 0; i < count; i++) {
+        auto& req = reqs.emplace_back(node, "/onion_req/v2");
+        auto* curl = req.handle();
+        curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, curl_off_t{-1});
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+        // Sends a byte whenever the next one is due, and otherwise pauses the upload until the loop
+        // below unpauses it.
+        curl_easy_setopt(
+                curl, CURLOPT_READFUNCTION, +[](char* buf, size_t, size_t, void* p) -> size_t {
+                    auto& t = *static_cast<trickle*>(p);
+                    auto now = std::chrono::steady_clock::now();
+                    if (now < t.next)
+                        return CURL_READFUNC_PAUSE;
+                    t.next = now + 500ms;
+                    buf[0] = 'x';
+                    return 1;
+                });
+        curl_easy_setopt(curl, CURLOPT_READDATA, &trickles[i]);
+        REQUIRE(curl_multi_add_handle(multi.get(), curl) == CURLM_OK);
+    }
+
+    auto started = std::chrono::steady_clock::now();
+    std::unordered_map<CURL*, std::chrono::steady_clock::duration> finished_after;
+    for (int running = count; running;) {
+        REQUIRE(curl_multi_perform(multi.get(), &running) == CURLM_OK);
+        int queued;
+        while (CURLMsg* msg = curl_multi_info_read(multi.get(), &queued))
+            if (msg->msg == CURLMSG_DONE)
+                finished_after[msg->easy_handle] = std::chrono::steady_clock::now() - started;
+        if (running) {
+            REQUIRE(curl_multi_poll(multi.get(), nullptr, 0, 100, nullptr) == CURLM_OK);
+            for (auto& r : reqs)
+                curl_easy_pause(r.handle(), CURLPAUSE_CONT);
+        }
+    }
+
+    long connects = 0;
+    for (auto& r : reqs) {
+        long n = 0;
+        curl_easy_getinfo(r.handle(), CURLINFO_NUM_CONNECTS, &n);
+        connects += n;
+        curl_multi_remove_handle(multi.get(), r.handle());
+        auto resp = r.finish(CURLE_OK);
+        CHECK(resp.status_code == 408);
+        auto took = finished_after.at(r.handle());
+        CHECK(took >= server::BODY_RECEIVE_WINDOW);
+        CHECK(took < server::BODY_RECEIVE_WINDOW + 5s);
+    }
+    CHECK(connects == 1);
+}
+
+// A client taking a large response far more slowly than RESPONSE_SEND_WINDOW allows is cut off once
+// the window runs out, its connection reset rather than left to drain.  The response has to be
+// bigger than the kernel will buffer: over loopback a socket's send buffer grows to several
+// megabytes, and a response that fits in it is finished as far as H2O is concerned, with only the
+// kernel left delivering it.
+TEST_CASE("https backend - H2O cuts off a response that drains too slowly", "[https]") {
+    for (const auto& version : http_versions(server::HttpsBackend::h2o)) {
+        DYNAMIC_SECTION("over " << version_name(version)) {
+            test_node node{server::HttpsBackend::h2o};
+            node.http_version = version;
+
+            test_request req{node, "/storage_rpc/v1"};
+            req.post(big_response_request(9'000'000));
+            auto* curl = req.handle();
+            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, small_receive_buffer);
+            curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, curl_off_t{2000});
+            curl_easy_setopt(curl, CURLOPT_TIMEOUT, 90L);
+            auto started = std::chrono::steady_clock::now();
+            auto r = req.perform();
+            auto took = std::chrono::steady_clock::now() - started;
+            CHECK(r.error != CURLE_OK);
+            CHECK(r.error != CURLE_OPERATION_TIMEDOUT);
+            CHECK(took >= server::RESPONSE_SEND_WINDOW);
+            CHECK(took < server::RESPONSE_SEND_WINDOW + 10s);
+        }
+    }
+}
+
+// A client taking a large response slowly, but still above the minimum rate, gets all of it, even
+// though H2O only sees its progress in bursts as the kernel's send buffer drains.
+TEST_CASE("https backend - H2O lets a slow response above the minimum rate finish", "[https]") {
+    for (const auto& version : http_versions(server::HttpsBackend::h2o)) {
+        DYNAMIC_SECTION("over " << version_name(version)) {
+            test_node node{server::HttpsBackend::h2o};
+            node.http_version = version;
+
+            constexpr size_t size = 700'000;
+            test_request req{node, "/storage_rpc/v1"};
+            req.post(big_response_request(size));
+            auto* curl = req.handle();
+            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, small_receive_buffer);
+            // Twice the minimum rate.
+            curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, curl_off_t{20 * 1024});
+            auto r = req.perform();
+            CHECK(r.error == CURLE_OK);
+            CHECK(r.status_code == 400);
+            CHECK(r.body.size() > size);
+        }
+    }
+}
 
 // A request still uploading its body when the server shuts down holds its connection open; H2O
 // must not wait on it forever, nor free the request while we still refer to it.  The client gets
