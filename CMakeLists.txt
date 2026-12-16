@@ -41,9 +41,10 @@ option(BUILD_TESTS "build storage server unit tests" OFF)
 
 # HTTPS server implementations.  Any that are enabled get compiled in; which one is used is chosen
 # at runtime with --https-backend (uWebSockets by default).  At least one must be enabled.
-# uWebSockets and H2O are what bring OpenSSL into the build; libmicrohttpd is kept building for
-# comparison.  H2O is the only one that also serves HTTP/2.
-option(HTTPS_BACKEND_UWEBSOCKETS "Build the uWebSockets (OpenSSL) HTTPS server backend" ON)
+# H2O is the default backend, and the only one that also serves HTTP/2.  uWebSockets and
+# libmicrohttpd can still be built, for comparison or as a fallback; H2O and uWebSockets are what
+# bring OpenSSL into the build.
+option(HTTPS_BACKEND_UWEBSOCKETS "Build the uWebSockets (OpenSSL) HTTPS server backend" OFF)
 option(HTTPS_BACKEND_MICROHTTPD "Build the libmicrohttpd (GnuTLS) HTTPS server backend" OFF)
 option(HTTPS_BACKEND_H2O "Build the H2O (OpenSSL) HTTPS server backend, serving HTTP/1.1 and HTTP/2" ON)
 if(NOT HTTPS_BACKEND_UWEBSOCKETS AND NOT HTTPS_BACKEND_MICROHTTPD AND NOT HTTPS_BACKEND_H2O)

@@ -29,9 +29,9 @@ built statically as part of the build:
 * sqlite >= 3.37.0
 * gnutls and ngtcp2 (required by oxen-libquic)
 
-The uWebSockets HTTPS backend (see below) additionally needs OpenSSL >= 3, which must come from the
-system: it is never built as part of the build, and that backend cannot be part of a
-`BUILD_STATIC_DEPS` build.
+The default H2O HTTPS backend (see below) additionally needs OpenSSL >= 3, zlib and libzstd, and the
+optional uWebSockets backend needs OpenSSL >= 3.  A `BUILD_STATIC_DEPS` build (see below) builds
+these too.
 
 These are used from the system if found, and otherwise built from the bundled submodules:
 * oxen-libquic >= 1.9
@@ -59,13 +59,12 @@ see supported run-time options.
 
 ## HTTPS backends
 
-The HTTPS listener has two interchangeable implementations: one on libmicrohttpd (GnuTLS, which the
-rest of the program already uses) and the previous one on uWebSockets (which brings in the system's
-OpenSSL).  By default only libmicrohttpd is built, and the resulting binary has no OpenSSL
-dependency.  The
-uWebSockets backend can be added with `-D HTTPS_BACKEND_UWEBSOCKETS=ON` (or built alone, with
-`-D HTTPS_BACKEND_MICROHTTPD=OFF` as well); when both are present, `--https-backend
-uwebsockets|microhttpd` selects one at startup, defaulting to `microhttpd`.
+The HTTPS listener has three interchangeable implementations: H2O (OpenSSL), which serves both
+HTTP/1.1 and HTTP/2, and uWebSockets (OpenSSL) and libmicrohttpd (GnuTLS), which serve HTTP/1.1
+only.  By default only H2O is built.  The others can be added with `-D HTTPS_BACKEND_UWEBSOCKETS=ON`
+and `-D HTTPS_BACKEND_MICROHTTPD=ON`, and H2O left out with `-D HTTPS_BACKEND_H2O=OFF`.  When more
+than one is built, `--https-backend h2o|uwebsockets|microhttpd` (or the short forms `uws` and `mhd`)
+selects one at startup, defaulting to `h2o`.  (Before version 2.14.0, uWebSockets was the default.)
 
 # Running
 

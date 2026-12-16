@@ -43,20 +43,21 @@ using nlohmann::json;
 
 namespace {
     constexpr std::array all_backends{
+            HttpsBackend::h2o,
             HttpsBackend::uwebsockets,
             HttpsBackend::microhttpd,
-            HttpsBackend::h2o,
     };
 
+    // The default comes first, so that --help lists it first.
     constexpr std::array backends{
+#ifdef OXENSS_HTTPS_H2O
+            HttpsBackend::h2o,
+#endif
 #ifdef OXENSS_HTTPS_UWEBSOCKETS
             HttpsBackend::uwebsockets,
 #endif
 #ifdef OXENSS_HTTPS_MICROHTTPD
             HttpsBackend::microhttpd,
-#endif
-#ifdef OXENSS_HTTPS_H2O
-            HttpsBackend::h2o,
 #endif
     };
 }  // namespace
