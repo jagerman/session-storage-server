@@ -43,6 +43,15 @@ namespace {
     constexpr auto shutdown_grace = 5s;
     constexpr auto shutdown_flush = 1s;
 
+    // How many request bodies one HTTP/2 connection may have arriving at once.  H2O's default is
+    // 1, which would queue a client's concurrent uploads behind one another.
+    constexpr size_t max_streaming_uploads_per_connection = 16;
+
+    // How long an HTTP/2 connection with nothing in flight is kept open.  H2O's default of 10
+    // seconds would make a client that keeps one connection for its requests set up a new one
+    // whenever its requests are further apart than that.
+    constexpr auto http2_idle_timeout = 60s;
+
     struct h2o_call;
 
     // The state of one request that needs its body read, shared between the request (which H2O
@@ -232,6 +241,10 @@ struct HTTPS_H2O::Impl {
         // one cuts off downloads over slow links sooner than uWebSockets does.
         globalconf.http1.req_io_timeout =
                 std::chrono::duration_cast<std::chrono::milliseconds>(HTTPS_IDLE_TIMEOUT).count();
+        globalconf.http2.idle_timeout =
+                std::chrono::duration_cast<std::chrono::milliseconds>(http2_idle_timeout).count();
+        globalconf.http2.max_concurrent_streaming_requests_per_connection =
+                max_streaming_uploads_per_connection;
         // At shutdown an HTTP/2 connection is told (GOAWAY) not to start anything new, and by
         // default H2O then waits however long its streams take; this has it close the connection
         // once our own grace period is up.
